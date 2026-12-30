@@ -6,14 +6,16 @@ import os
 from pathlib import Path
 import sys
 import threading
+from bridge import APP_NAME, Worker
 
 user = C.WinDLL("user32", use_last_error=True)
 HOTKEY = 1
+PARK_HEIGHT = 3200
 WM_HOTKEY = 0x0312
 MOD_CTRL_ALT_NOREPEAT = 0x4003
 SW_SHOWNOACTIVATE, SW_MAXIMIZE, SW_SHOWMINNOACTIVE = 4, 3, 7
 SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 1, 4, 16
-STATE = Path(os.environ["LOCALAPPDATA"]) / "QQMask" / "window.json"
+STATE = Path(os.environ["LOCALAPPDATA"]) / APP_NAME / "window.json"
 
 
 class Placement(C.Structure):
@@ -23,6 +25,10 @@ class Placement(C.Structure):
     def __init__(self):
         super().__init__()
         self.length = C.sizeof(self)
+
+
+class MonitorInfo(C.Structure):
+    _fields_ = [("size", W.DWORD), ("screen", W.RECT), ("work", W.RECT), ("flags", W.DWORD)]
 
 
 def api(name, result, *args):
@@ -37,6 +43,8 @@ move = api("SetWindowPos", W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.
 owner = api("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 caption = api("GetWindowTextW", C.c_int, W.HWND, W.LPWSTR, C.c_int)
 monitor = api("MonitorFromWindow", W.HANDLE, W.HWND, W.DWORD)
+monitor_at = api("MonitorFromPoint", W.HANDLE, W.POINT, W.DWORD)
+get_monitor_info = api("GetMonitorInfoW", W.BOOL, W.HANDLE, C.POINTER(MonitorInfo))
 minimized = api("IsIconic", W.BOOL, W.HWND)
 visible = api("IsWindowVisible", W.BOOL, W.HWND)
 activate = api("SetForegroundWindow", W.BOOL, W.HWND)
@@ -44,7 +52,10 @@ foreground = api("GetForegroundWindow", W.HWND)
 register = api("RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister = api("UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
 peek = api("PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT)
-metric = api("GetSystemMetrics", C.c_int, C.c_int)
+get_rect = api("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+monitor_callback = C.WINFUNCTYPE(W.BOOL, W.HANDLE, W.HDC, C.POINTER(W.RECT), W.LPARAM)
+enum_monitors = api("EnumDisplayMonitors", W.BOOL, W.HDC, C.POINTER(W.RECT),
+                    monitor_callback, W.LPARAM)
 
 
 def require(ok):
@@ -52,11 +63,36 @@ def require(ok):
         raise OSError("Window operation failed")
 
 
-def offscreen_position():
-    # The virtual desktop includes monitors to the left or above the primary.
-    left, top, width = metric(76), metric(77), metric(78)
-    require(width > 0)
-    return left + width + 128, top + 32
+def monitor_rects():
+    screens = []
+    @monitor_callback
+    def collect(handle, dc, ptr, data):
+        r = ptr.contents
+        if r.right > r.left and r.bottom > r.top:
+            screens.append((r.left, r.top, r.right, r.bottom))
+        return True
+    require(enum_monitors(None, None, collect, 0) and screens)
+    return screens
+
+
+def corner_position(screens):
+    # The virtual desktop's lower-right corner may be a gap. At the
+    # rightmost x, use the lowest monitor that actually contains this x.
+    right, bottom = max((r, b) for _, _, r, b in screens)
+    return right - 1, bottom - 1
+
+
+def screen_rect(hwnd):
+    rect = W.RECT()
+    require(get_rect(hwnd, C.byref(rect)))
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def workspace_point(x, y):
+    info = MonitorInfo()
+    info.size = C.sizeof(info)
+    require(get_monitor_info(monitor_at(W.POINT(x, y), 0), C.byref(info)))
+    return x + info.screen.left - info.work.left, y + info.screen.top - info.work.top
 
 
 def load_saved(target):
@@ -92,28 +128,40 @@ class QQWindow:
         return p
 
     def onscreen(self):
-        return bool(visible(self.hwnd) and not minimized(self.hwnd) and monitor(self.hwnd, 0))
+        if not visible(self.hwnd) or minimized(self.hwnd) or not monitor(self.hwnd, 0):
+            return False
+        x, y, right, bottom = screen_rect(self.hwnd)
+        return any(min(right, r) - max(x, l) > 1 and min(bottom, b) - max(y, t) > 1
+                   for l, t, r, b in monitor_rects())
 
     def hide(self):
         p = self.placement()
-        if self.saved and not minimized(self.hwnd) and not self.onscreen():
-            return
-        rect = p.normal
-        data = dict(target=self.target, show=p.show,
-                    rect=[rect.left, rect.top, rect.right, rect.bottom])
-        # Commit a recovery record before changing anything on the desktop.
-        STATE.parent.mkdir(parents=True, exist_ok=True)
-        temp = STATE.with_suffix(".tmp")
-        temp.write_text(json.dumps(data), encoding="utf-8")
-        temp.replace(STATE)
-        self.saved = data
+        x, y = corner_position(monitor_rects())
+        # Preserve the original placement across a crash.
+        if not self.saved or self.onscreen():
+            rect = p.normal
+            data = dict(target=self.target, show=p.show,
+                        rect=[rect.left, rect.top, rect.right, rect.bottom])
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            temp = STATE.with_suffix(".tmp")
+            temp.write_text(json.dumps(data), encoding="utf-8")
+            temp.replace(STATE)
+            self.saved = data
         if p.show in (2, 3):
+            # Restore directly at the corner instead of first showing the saved rect.
+            left, top = workspace_point(x, y)
+            width = p.normal.right - p.normal.left
+            height = p.normal.bottom - p.normal.top
+            p.normal = W.RECT(left, top, left + width, top + height)
+            p.flags = 0
             p.show = SW_SHOWNOACTIVATE
             require(self.matches() and set_place(self.hwnd, C.byref(p)))
-        x, y = offscreen_position()
-        require(self.matches() and move(self.hwnd, None, x, y, 0, 0,
-                                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
-        require(not minimized(self.hwnd) and not monitor(self.hwnd, 0))
+        left, top, right, bottom = screen_rect(self.hwnd)
+        flags = SWP_NOZORDER | SWP_NOACTIVATE
+        require(self.matches() and move(self.hwnd, None, x, y, right-left,
+                                       max(PARK_HEIGHT, bottom-top), flags))
+        require(not minimized(self.hwnd) and monitor(self.hwnd, 0)
+                and screen_rect(self.hwnd)[:2] == (x, y))
         # When the shortcut brought QQ forward, return to that same application
         # on the way back. Never override a subsequent switch to a third window.
         if self.previous:
@@ -157,7 +205,8 @@ class QQWindow:
         self.saved = None
 
     def toggle(self):
-        if not self.onscreen():
+        # A matching record may survive a display layout change.
+        if (self.saved and load_saved(self.target) == self.saved) or not self.onscreen():
             self.restore()
         else:
             self.hide()
@@ -169,7 +218,7 @@ def guard(window, stop):
         return
     try:
         window.hide()
-        print("QQ off-screen. Ctrl+Alt+Q to show or hide.")
+        print("QQ parked at 1x1 corner. Ctrl+Alt+Q to show or hide.")
         msg = W.MSG()
         ticks = 0
         while not stop.wait(0.05):
@@ -179,7 +228,9 @@ def guard(window, stop):
                 return
             if peek(C.byref(msg), None, WM_HOTKEY, WM_HOTKEY, 1) and msg.wParam == HOTKEY:
                 window.toggle()
-                print("QQ off-screen." if window.saved else "QQ restored.")
+                print("QQ parked at 1x1 corner." if window.saved else "QQ restored.")
+            elif minimized(window.hwnd) and visible(window.hwnd):
+                window.hide()
     finally:
         try:
             window.restore(exiting=True)
@@ -199,8 +250,7 @@ def watch_bridge(stop):
 def main():
     user.SetThreadDpiAwarenessContext(C.c_void_p(-4))
     if sys.argv[1:] == ["--restore"]:
-        from bridge import Worker
-        worker = Worker(False)
+        worker = Worker()
         try:
             target = worker(op="window")
         finally:

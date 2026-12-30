@@ -1,5 +1,7 @@
 ﻿$ErrorActionPreference='Stop'
-$source=Get-Content ".\worker.ps1" -Raw
+# ScriptBlock.Create has no PSScriptRoot when run from the console.
+$base=if($PSScriptRoot){$PSScriptRoot}elseif(Test-Path .\tests\test_focus.ps1){'.\tests'}else{'.'}
+$source=Get-Content -LiteralPath (Join-Path $base '..\worker.ps1') -Raw -Encoding UTF8
 Invoke-Expression $source.Substring($source.IndexOf('function Restore-Editor'),$source.IndexOf('function ProcessRequest')-$source.IndexOf('function Restore-Editor'))
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type @"
@@ -14,10 +16,13 @@ public class NativeQQ{
    return true;
  }
  public static int active=2,calls=0;
+ public static bool outside=false;
+ public static System.IntPtr MonitorFromWindow(int h,int flags){return new System.IntPtr(outside ? 0 : 1);}
  public static bool allow=false,interrupt=false;
  public static int Front(){return active;}
  public static int Owner(int x){return 9;}
- public static bool IsIconic(int x){return false;}
+ public static int minimizedChecks=0;
+ public static bool IsIconic(int x){if(minimizedChecks<=0)return false;minimizedChecks--;return true;}
  public static bool IsWindowVisible(int x){return true;}
  public static bool SetForegroundWindow(int x){calls++;if(interrupt)active=4;else if(allow)active=x;return allow;}
 }
@@ -120,5 +125,60 @@ $script:uncertain=$true
 Assert-Stopped $submit '*uncertain*'
 if($script:clicked -ne 2){throw 'retried'}
 'PASS: fast input, draft checks, focus loss, no resend'
+
+$env:QQ_WEB_CAPTION='mock'
+$script:header='current'
+$script:rowName='target'
+$script:opens=0
+$script:timeout=$false
+$script:row=[pscustomobject]@{Cached=@{ClassName='recent-contact-item'};Current=@{IsEnabled=$true}}
+$row | Add-Member ScriptMethod GetCurrentPattern {param($pattern) return $this}
+$row | Add-Member ScriptMethod Invoke {$script:opens++}
+$openReq=@{session='2';previous='current';title='target'}
+function Get-Nodes($window){return $script:row}
+function One($tree,$cls){return @{Current=@{ClassName='is-empty'}}}
+function Assert-Origin($origin,$ownerId){if([NativeQQ]::active -ne $origin){throw 'Foreground changed'}}
+function Get-RecentName($element){return $script:rowName}
+function Wait-ChatTitle($expected){if($script:timeout){throw 'Open timeout'};$script:header=$expected}
+[NativeQQ]::active=1
+$open={Open-RecentChat $openReq @{Current=@{ProcessId=9}} 2 'current' @($row) 1 9}
+[NativeQQ]::minimizedChecks=3
+Wait-QQWindow 2
+if([NativeQQ]::minimizedChecks -or $script:opens){throw 'Unexpected action during restore'}
+[NativeQQ]::minimizedChecks=1
+Assert-Stopped $open '*still minimized*'
+[NativeQQ]::posted='draft'
+Assert-Stopped $open '*draft*'
+[NativeQQ]::posted=''
+$script:rowName='renamed'
+Assert-Stopped $open '*target unavailable*'
+$script:rowName='target'
+[NativeQQ]::outside=$true
+Assert-Stopped $open '*restore QQ*'
+[NativeQQ]::outside=$false
+if($script:opens){throw 'Unexpected preflight click'}
+$result=& $open
+if(!$result.opened -or $script:opens -ne 1){throw 'Open failed'}
+$script:header='current'
+$script:timeout=$true
+Assert-Stopped $open '*timeout*'
+if($script:opens -ne 2){throw 'Repeated timed-out click'}
+$script:timeout=$false
+$script:header='target'
+Assert-Stopped $open '*title changed*'
+$row.Cached.ClassName='recent-contact-item recent-contact-item--selected'
+$result=& $open
+if(!$result.opened -or $script:opens -ne 2){throw 'Repeated delayed click'}
+$script:header='unrelated'
+Assert-Stopped $open '*title changed*'
+if($script:opens -ne 2){throw 'Overrode user switch'}
+'PASS: direct switching, timeout, delayed selection and draft guard'
+
+$pattern=@{Current=@{VerticalViewSize=20.0}}
+if((Get-PageOffset $pattern 100 -1) -ne 83.75){throw 'Wrong previous page offset'}
+if((Get-PageOffset $pattern 10 1) -ne 26.25){throw 'Wrong next page offset'}
+$pattern.Current.VerticalViewSize=100
+if((Get-PageOffset $pattern 0 1) -ne 0){throw 'Non-scrollable viewport'}
+'PASS: scroll percentages in both directions'
 
 

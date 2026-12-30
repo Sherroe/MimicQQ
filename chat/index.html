@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MimicQQ</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script>
+</head>
+<body>
+<div id="shade"></div>
+<aside>
+  <div class="railhead"><button id="logo" aria-label="MimicQQ" title="关于 MimicQQ"></button><button id="collapse" data-i="panel" title="关闭侧栏"></button></div>
+  <nav>
+    <button id="new" data-i="edit">发起对话</button>
+    <button id="search" data-i="search">搜索聊天</button>
+    <button id="filter" data-i="people">全部会话</button>
+  </nav>
+  <div id="chats"></div>
+  <button id="settings"><span class="avatar">M</span><span>MimicQQ<small id="mode">正在连接</small></span><span data-i="more"></span></button>
+</aside>
+<main>
+  <header>
+    <button id="expand" data-i="panel" title="打开侧栏"></button>
+    <button id="title"><strong id="name">MimicQQ</strong><span data-i="down"></span></button>
+    <div class="space"></div>
+    <button id="pin" data-i="pin" title="置顶会话"></button>
+    <button id="more" data-i="more" title="更多选项"></button>
+  </header>
+  <section id="scroll"><div id="thread" class="column"></div></section>
+  <footer class="column">
+    <button id="bottom" data-i="arrow" title="回到底部" hidden></button>
+    <div id="notice" role="status"></div>
+    <form id="composer">
+      <textarea rows="1" id="input" placeholder="发送消息" aria-label="消息内容"></textarea>
+      <div class="bar">
+        <button type="button" id="plus" data-i="plus" title="常用回复"></button>
+        <button type="button" id="emoji" data-i="smile" title="表情"></button>
+        <div class="space"></div><small id="count"></small>
+        <button id="send" data-i="arrow" title="发送消息" disabled></button>
+      </div>
+    </form>
+    <div id="hint"></div>
+  </footer>
+</main>
+<div id="pop" hidden></div>
+<dialog><div class="dialoghead"><strong id="heading"></strong><button id="close" data-i="x" title="关闭"></button></div><div id="content"></div></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

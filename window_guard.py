@@ -40,6 +40,7 @@ monitor = api("MonitorFromWindow", W.HANDLE, W.HWND, W.DWORD)
 minimized = api("IsIconic", W.BOOL, W.HWND)
 visible = api("IsWindowVisible", W.BOOL, W.HWND)
 activate = api("SetForegroundWindow", W.BOOL, W.HWND)
+foreground = api("GetForegroundWindow", W.HWND)
 register = api("RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister = api("UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
 peek = api("PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT)
@@ -77,6 +78,7 @@ class QQWindow:
         self.target = target
         self.hwnd = target["hwnd"]
         self.saved = load_saved(target)
+        self.previous = None
 
     def matches(self):
         pid = W.DWORD()
@@ -112,10 +114,27 @@ class QQWindow:
         require(self.matches() and move(self.hwnd, None, x, y, 0, 0,
                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
         require(not minimized(self.hwnd) and not monitor(self.hwnd, 0))
+        # When the shortcut brought QQ forward, return to that same application
+        # on the way back. Never override a subsequent switch to a third window.
+        if self.previous:
+            hwnd, pid = self.previous
+            self.previous = None
+            current = W.DWORD()
+            if (owner(hwnd, C.byref(current)) and current.value == pid
+                    and visible(hwnd) and not minimized(hwnd) and foreground() == self.hwnd):
+                activate(hwnd)
 
     def restore(self, *, exiting=False):
-        if exiting and (not self.saved or load_saved(self.target) is None and self.onscreen()):
-            return
+        if exiting:
+            if not self.saved or not self.matches():
+                return
+            if self.onscreen() and load_saved(self.target) is None:
+                return  # RestoreQQ.cmd has already returned the window.
+        else:
+            hwnd = foreground()
+            pid = W.DWORD()
+            if hwnd and hwnd != self.hwnd and owner(hwnd, C.byref(pid)):
+                self.previous = hwnd, pid.value
         p = self.placement()
         if self.saved:
             # Placement uses workspace coordinates, never pass these to SetWindowPos.

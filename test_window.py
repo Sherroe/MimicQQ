@@ -22,7 +22,7 @@ class WindowTests(unittest.TestCase):
                                get_place=Mock(side_effect=self.get_place),
                                monitor=lambda h, flags: self.in_view,
                                minimized=lambda h: self.show == 2,
-                               visible=lambda h: True, activate=Mock(),
+                               visible=lambda h: True, activate=Mock(), foreground=Mock(return_value=0),
                                register=Mock(return_value=True), unregister=Mock())
         mocks.start()
         self.addCleanup(mocks.stop)
@@ -80,6 +80,23 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.rect, initial)
         self.assertEqual(self.show, 1)
         self.assertFalse(g.STATE.exists())
+
+    def test_return_to_previous_app_only_if_qq_still_active(self):
+        def owner(hwnd, pid):
+            pid._obj.value = 80
+            return 1
+        with patch.object(g, "owner", owner):
+            self.window.hide()
+            for current in (12, 99):
+                g.foreground.return_value = 42
+                self.window.toggle()
+                g.activate.reset_mock()
+                g.foreground.return_value = current
+                self.window.toggle()
+                if current == 12:
+                    g.activate.assert_called_once_with(42)
+                else:
+                    g.activate.assert_not_called()
 
     def test_exit(self):
         for self.show in (1, 2, 3):

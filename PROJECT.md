@@ -4,6 +4,8 @@ MimicQQ 让用户在独立聊天窗口或工作软件中，使用自己的 QQ �
 
 ## 实现方案
 
+启动脚本通过 `scripts/run.cmd` 依次检查项目内的 `.venv`、`python`、`py -3` 和常见安装目录。独立窗口、恢复工具及焦点探针需要 Python 3.10+。VS Code 桥接和 OneBot 回环测试使用 Python 3.11+ 与 `websockets==17.4`。
+
 两个入口都通过 `bridge.py` 调用常驻的 `worker.ps1`，由它操作官方 QQNT 界面。两个入口各自启动服务，请勿同时使用。桥接层串行处理读取、切换和发送。常驻 PowerShell 进程通过标准输入输出交换逐行 JSON，诊断写入 stderr。
 
 ### 独立聊天窗口

@@ -1,5 +1,7 @@
 @echo off
+setlocal
 title MimicQQ - Restore QQ
-cd /d "%~dp0"
-python -B -u window_guard.py --restore
-if errorlevel 1 pause
+call "%~dp0scripts\run.cmd" restore
+set "result=%errorlevel%"
+if not "%result%"=="0" pause
+exit /b %result%

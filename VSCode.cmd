@@ -1,5 +1,7 @@
 @echo off
+setlocal
 title MimicQQ - VS Code
-cd /d "%~dp0"
-python -B -u bridge.py
-if errorlevel 1 pause
+call "%~dp0scripts\run.cmd" vscode
+set "result=%errorlevel%"
+if not "%result%"=="0" pause
+exit /b %result%

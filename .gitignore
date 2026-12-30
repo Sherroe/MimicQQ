@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.local.json
+*.log
+window.json
+window.tmp
+
+# Browser tests and Windows
+node_modules/
+playwright-report/
+test-results/
+Thumbs.db
+Desktop.ini

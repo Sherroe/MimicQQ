@@ -1,5 +1,7 @@
 @echo off
+setlocal
 title MimicQQ - Focus Test
-cd /d "%~dp0.." || exit /b 1
-python -u bridge.py --focus-test
+call "%~dp0..\scripts\run.cmd" focus
+set "result=%errorlevel%"
 pause
+exit /b %result%

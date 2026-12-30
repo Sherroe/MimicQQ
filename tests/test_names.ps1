@@ -48,10 +48,10 @@ $nodes=@(
  New-TestNode $text 'world' ''
 )
 $walker | Add-Member ScriptMethod GetParent {param($node) @{Current=@{ClassName=$node.ParentClass}}}
-if((Get-MessageRow $nodes $walker).text -cne 'hello world'){throw 'Text filtering'}
-if((Get-MessageSide $nodes) -ne 'self'){throw 'Outer message direction'}
-if((Get-MessageSide $nodes[1..4]) -ne 'other'){throw 'Other direction'}
-if((Get-MessageSide $nodes[3..4]) -ne 'unknown'){throw 'Unknown direction'}
+$row=Get-MessageRow $nodes $walker
+if($row.text -cne 'hello world' -or !$row.mine){throw 'Text or outer message direction'}
+if((Get-MessageRow $nodes[1..4] $walker).mine){throw 'Other direction'}
+if((Get-MessageRow $nodes[3..4] $walker).mine){throw 'Unknown direction'}
 'PASS: cached text and message direction'
 
 $groupRow=@(
@@ -72,5 +72,5 @@ $row=Get-MessageRow $groupRow $walker
 if(!$row.mine -or $row.stamp -cne '12:35' -or $row.badge -cne 'LV.12 Admin' -or
    $row.sender -cne ('A B'+$heart) -or $row.text -cne '12:45 LV.7 hello'){throw 'Group fields'}
 $row=Get-MessageRow $groupRow[7..8] $walker
-if($row.sender -or $row.badge -or $row.stamp -or !$row.text){throw 'Private fields'}
+if(!$row.mine -or $row.sender -or $row.badge -or $row.stamp -or !$row.text){throw 'Private fields'}
 'PASS: group and private message fields'

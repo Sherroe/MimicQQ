@@ -8,7 +8,6 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -34,7 +33,7 @@ OPEN_ERRORS = {
 
 
 class Client:
-    def __init__(self, bridge=None, caption=APP_NAME):
+    def __init__(self, bridge, caption=APP_NAME):
         self.bridge = bridge
         self.caption = caption
         self.closing = False
@@ -74,11 +73,6 @@ class Client:
                     messages=[dict(id=m.id, **m.display) for m in messages])
 
     def request(self, data):
-        b = self.bridge
-        if b is None:
-            if data.get("op") != "state":
-                raise ValueError
-            return {"demo": True}
         priority = data.get("op") in ("open","send")
         if priority:
             self.interactive.set()
@@ -294,29 +288,24 @@ def launch(url, caption):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--demo", action="store_true")
-    args = parser.parse_args(argv)
+    argparse.ArgumentParser().parse_args(argv)
     caption = f"{APP_NAME} {secrets.token_hex(5)}"
-    worker = None if args.demo else Worker(web_caption=caption)
+    worker = Worker(web_caption=caption)
     try:
-        client = Client(Bridge(worker) if worker else None, caption)
-        guard = window_guard(worker) if worker else nullcontext()
-        with server(client) as http, guard:
-            print(APP_NAME, "DEMO" if args.demo else "Chat", "| Close the window to exit")
+        client = Client(Bridge(worker), caption)
+        with server(client) as http, window_guard(worker):
+            print(APP_NAME, "Chat", "| Close the window to exit")
             launch(f"http://{http.host}/#{http.token}", caption)
             http.serve_window()
-            if worker:
-                # Give an in-flight operation time to finish, even if UIA stalls.
-                client.closing = True
-                if client.bridge.lock.acquire(timeout=5):
-                    client.bridge.lock.release()
+            # Give an in-flight operation time to finish, even if UIA stalls.
+            client.closing = True
+            if client.bridge.lock.acquire(timeout=5):
+                client.bridge.lock.release()
     except KeyboardInterrupt:
         pass
     finally:
-        if worker:
-            worker.proc.terminate()
-            worker.proc.wait(timeout=3)
+        worker.proc.terminate()
+        worker.proc.wait(timeout=3)
 
 
 if __name__ == "__main__":

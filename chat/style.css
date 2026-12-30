@@ -44,7 +44,6 @@ header{padding:0 17px;gap:5px}
 .message .body{white-space:pre-wrap}
 .stamp{text-align:center;color:var(--gray);font-size:12px;margin-bottom:-10px}
 .page{display:block;margin:4px auto;padding:6px 14px;font-size:13px;color:var(--gray);border-radius:14px}
-.page:hover{background:var(--hover)}
 [aria-busy=true] .page{opacity:.55;cursor:progress}
 .message .badge{font-size:12px;white-space:pre-wrap}
 .message .sender{font-size:14px;font-weight:600;margin-bottom:3px}

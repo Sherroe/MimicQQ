@@ -2,7 +2,6 @@
 const $ = id => document.getElementById(id);
 const paths = {
  panel:'M5 3.5h14A2 2 0 0 1 21 5.5v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2 M9 4v16',
- edit:'M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6M18 3a2.1 2.1 0 0 1 3 3l-9 9-4 1 1-4Z',
  search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0 M16 16l5 5',
  people:'M15 20v-1a6 5 0 0 0-12 0v1 M12.5 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0 M16 4a3.6 3.6 0 0 1 0 7 M17 14q5 1 4 6',
  more:'M5 12h.3M12 12h.3M19 12h.3', down:'M6 9l6 6 6-6',
@@ -78,42 +77,12 @@ async function api(payload){
 const types=['全部会话','群聊','联系人','未分类'];
 const drafts=new Map(), cache=new Map(), meta=new Map();
 const outbox=[];
-let pages=[],paging='',chats=[],selected=null,current=null,demo=false,busy=false,
+let pages=[],paging='',chats=[],selected=null,current=null,busy=false,
     problem='',filter=0,polling=false,signature='',railKey='',toastTimer;
 const chat=()=>chats.find(c=>c.id===selected);
 function details(id){
  if(!meta.has(id))meta.set(id,{type:3,pin:false});
  return meta.get(id);
-}
-function demoData(){
- const data=[
- ['周末徒步小队',1,[
-   ['这周六要不要去走一下龙脊？看了下天气，晴天，温度也刚刚好。','林一','09:32','LV.12  群主'],
-   ['可以！上次说的那条路线，全程大概要走多久？'],
-   ['从土地湾出发，沿着山脊一路走到大浪湾，全程大约 8 公里。慢慢走，算上拍照和休息，预留 4 个小时就够了。','陈屿'],
-   ['那我们几点集合？我想留点时间去海边坐坐。'],
-   ['早上 9 点，筲箕湾地铁站 A3 出口见。出站一起坐巴士到起点，下午两点左右就能到海边了。','林一'],
-   ['好，我带相机和野餐垫。'],
-   ['我来带三明治和水果。山脊上没什么树荫，大家记得带帽子，多装一点水。🌿','许知夏']
- ]],
- ['陈屿',2,[['昨天那卷胶片洗出来了，海边那几张特别好看。',true],['发给我看看！'],['晚上整理好发你。',true]]],
- ['产品设计讨论组',1,[['新版交互稿放在共享文件夹了。','小北'],['收到，我下午看一下。']]],
- ['许知夏',2,[['周末的展览还有票，要一起去吗？',true]]],
- ['摄影与后期交流',1,[['这周的摄影主题是「光影」。','小川']]],
- ['文件传输助手',2,[['记得整理本周的会议笔记。']]],
- ['林一',2,[['下次试试日落时分去拍照吧。',true]]],
- ['游戏开发交流群',1,[['有人试过新的渲染管线吗？','阿泽']]],
- ['小北',2,[['中午见！',true]]],
- ['咖啡研究所',1,[['今天试了新豆子，果香很明显。','鹿鸣']]],
- ['家人群',1,[['周日回来吃饭。','妈妈']]],
- ['阿泽',2,[['文档已经更新了。',true]]]
- ];
- chats=data.map(([name,type,lines],id)=>{
-   meta.set(id,{type,pin:id<2});
-   cache.set(id,lines.map(([text,from,stamp,badge])=>({text,mine:!from,sender:typeof from==='string'?from:'',stamp,badge})));
-   return {name,id};
- });
- selected=0;
 }
 function toast(msg){
  clearTimeout(toastTimer);
@@ -141,7 +110,7 @@ document.addEventListener('pointerdown',e=>{if(!pop.contains(e.target))pop.hidde
 window.onresize=()=>pop.hidden=true;
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape')pop.hidden=true;
- if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();search(false)}
+ if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();search()}
 });
 function select(id){
  if(busy)return;
@@ -150,7 +119,7 @@ function select(id){
  pages=pages.filter(p=>p==='contacts'||p==='previous');
  $('input').value=drafts.get(id)||'';
  dialog.close();if(mobile.matches)collapse(true);
- if(!demo&&!problem&&current!==id&&chat())return runAction('open');
+ if(!problem&&current!==id&&chat())return runAction('open');
  render();refresh();
 }
 function row(c){
@@ -162,7 +131,7 @@ function row(c){
  if(details(c.id).type===1)b.prepend(icon('people'));
  return b;
 }
-function search(start){
+function search(){
  const q=node('input'),results=node('div','','results');
  q.placeholder='按会话名称搜索';
  q.oninput=()=>{
@@ -176,10 +145,9 @@ function search(start){
      e.preventDefault();results.querySelector('button')?.click();
    }
  };
- q.oninput();modal(start?'选择最近会话':'搜索聊天',q,results);q.focus();
+ q.oninput();modal('搜索聊天',q,results);q.focus();
 }
-$('new').onclick=()=>search(true);
-$('search').onclick=()=>search(false);
+$('search').onclick=search;
 $('filter').onclick=()=>menu($('filter'),types.map((t,i)=>[t,()=>{filter=i;render()},filter===i?'check':null]));
 function rail(){
  const key=JSON.stringify([chats,selected,filter,[...meta],pages]);
@@ -209,7 +177,7 @@ function more(e){
 }
 $('title').onclick=$('more').onclick=more;
 function about(){
- modal('MimicQQ · 拟态QQ',node('p',demo?'演示模式使用虚构会话。所有操作只在本页生效。':
+ modal('MimicQQ · 拟态QQ',node('p',
  '本机 QQ 桌面桥接\n仅采集当前会话已渲染的文字。QQ 标记为自己发送的消息显示在右侧，其余消息保持左侧显示。可在标题菜单手动标记群聊和联系人。'),
  node('p','置顶、分类和草稿只保留在本次页面中。切换 QQ 账号前请退出服务。'));
 }
@@ -242,7 +210,7 @@ function anchor(box,selector){
  };
 }
 async function loadPage(direction){
- if(demo||busy||paging||problem||!pages.includes(direction))return;
+ if(busy||paging||problem||!pages.includes(direction))return;
  const id=selected,request=++revision;
  paging=direction;polling=false;
  const rail=$('chats'),contacts=['contacts','previous'].includes(direction);
@@ -277,12 +245,12 @@ function watchEdges(box,up,down){
 }
 watchEdges($('chats'),'previous','contacts');
 watchEdges(scrollBox,'older','newer');
-function editable(){return !!chat()&&!busy&&(demo||(!problem&&current===selected))}
+function editable(){return !busy&&!problem&&current===selected&&!!chat()}
 function resize(){
  input.style.height='auto';input.style.height=input.scrollHeight+'px';
  const n=[...input.value].length;
  $('count').textContent=n>150?n+'/200':'';
- $('send').disabled=!editable()||!input.value.trim()||(!demo&&(n>200||/[\r\n\t]/.test(input.value)));
+ $('send').disabled=!editable()||!input.value.trim()||n>200||/[\r\n\t]/.test(input.value);
 }
 input.oninput=()=>{drafts.set(selected,input.value);resize()};
 function insert(t){
@@ -304,13 +272,13 @@ function message(m){
 }
 function render(){
  rail();
- const c=chat(),d=details(selected),other=c&&!demo&&current!==selected;
+ const c=chat(),d=details(selected),other=c&&current!==selected;
  $('name').textContent=c?.name||'MimicQQ';
  for(const k of ['pin','more','title'])$(k).disabled=!c;
  $('pin').classList.toggle('on',d.pin);
  $('pin').title=d.pin?'取消置顶':'置顶会话';
  $('pin').setAttribute('aria-label',$('pin').title);
- $('mode').textContent=demo?'本地演示':problem?'连接异常':'已连接';
+ $('mode').textContent=problem?'连接异常':'已连接';
  const pending=outbox.filter(m=>m.chat===selected);
  const messages=[...(cache.get(selected)||[]),...pending];
  const key=JSON.stringify([selected,messages,problem,other,!!c,pages]);
@@ -344,7 +312,6 @@ function render(){
  input.disabled=!c||busy;
  for(const id of ['plus','emoji'])$(id).disabled=input.disabled;
  input.placeholder=!c?'等待选择会话':'给 '+c.name+' 发送消息';
- $('hint').textContent=demo?'演示模式 · 消息仅保留在当前页面':'仅支持单行纯文本，最多 200 字。发送前请核对会话。';
  resize();
 }
 function applyState(state){
@@ -376,14 +343,13 @@ function applyState(state){
 }
 let revision=0;
 async function refresh(){
- if(demo||polling||busy||paging)return;
+ if(polling||busy||paging)return;
  const request=revision;
  polling=true;
  try{
    const state=await api({op:'state',id:selected,background:current!==null});
    if(request!==revision)return;
-   if(state.demo){demo=true;demoData()}
-   else applyState(state);
+   applyState(state);
  }catch{
    if(request!==revision)return;
    current=null;problem='本地服务连接失败。请关闭页面并重新运行启动脚本。';
@@ -392,9 +358,9 @@ async function refresh(){
  }
 }
 async function runAction(op){
- if(busy||!chat()||demo||problem)return;
+ if(busy||!chat()||problem)return;
  const id=selected,send=op==='send';
- if(send&&!editable())return;
+ if(send&&current!==id)return;
  // Ignore snapshots requested before this action.
  revision++;polling=false;busy=true;
  let state,entry,reload=true;
@@ -404,7 +370,7 @@ async function runAction(op){
           after:Math.max(0,...rows.map(m=>m.id))};
    outbox.push(entry);
    if(outbox.length>30)outbox.shift();
-   input.value='';resize();
+   input.value='';
  }
  render();
  if(send)toBottom();
@@ -439,16 +405,14 @@ async function runAction(op){
 $('composer').onsubmit=e=>{
  e.preventDefault();
  if($('send').disabled)return;
- if(!demo)return runAction('send');
- cache.get(selected).push({mine:true,text:input.value});
- input.value='';input.oninput();render();toBottom();input.focus();
+ runAction('send');
 };
 input.onkeydown=e=>{
- if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&(!demo||!e.shiftKey)){
+ if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229){
    e.preventDefault();
    if(!e.repeat&&!e.shiftKey)$('composer').requestSubmit();
  }
 };
 refresh().then(()=>{
- if(!demo)setInterval(()=>{if(!document.hidden&&!dialog.open)refresh()},1300);
+ setInterval(()=>{if(!document.hidden&&!dialog.open)refresh()},1300);
 });

@@ -13,7 +13,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    page.on('pageerror',err=>errors.push(err.message));
    let current=1,sends=0,opens=0,count=0;
    const state=id=>({
-     current,selected:id,caption:'Demo',pages:[],error:'',
+     current,selected:id,caption:'MimicQQ test',pages:[],error:'',
      chats:[{id:1,name:'First'},{id:2,name:'Second'}],
      messages:[{id,text:'cached '+id},...Array.from({length:id===1?count:0},
        (_,i)=>({id:50+i,mine:true,text:'repeat'}))]
@@ -44,7 +44,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
      }
      return route.abort();
    });
-   await page.goto('http://localhost/#demo');
+   await page.goto('http://localhost/#test');
    const click=id=>page.locator('.row[data-key="'+id+'"]').click();
    const ready=()=>page.waitForSelector('#input:enabled');
    await ready();

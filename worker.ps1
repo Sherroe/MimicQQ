@@ -123,8 +123,16 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
  $area='text'
  $fields=@{stamp=@();badge=@();sender=@();text=@()}
  $picture=$false
+ # Only the first wrapper and content container count, ignoring nested quotes.
+ $outerSelf=$contentSelf=$null
  $raw=foreach($node in $nodes){
    $classes=$node.Cached.ClassName -csplit '\s+'
+   if($null -eq $outerSelf -and $classes -ccontains 'message-container'){
+     $outerSelf=$classes -ccontains 'message-container--self'
+   }
+   if($null -eq $contentSelf -and $classes -ccontains 'msg-content-container'){
+     $contentSelf=$classes -ccontains 'container--self' -and $classes -cnotcontains 'container--others'
+   }
    if($area -ne 'body'){
      if($classes -ccontains 'message__timestamp'){$area='stamp'}
      elseif($classes -ccontains 'message-container'){$area='header'}
@@ -149,26 +157,7 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
  if(!$text -and $picture){$text='[图片]'}
  return @{raw=($raw -join ' ');text=$text;stamp=($fields.stamp -join ' ');
           badge=($fields.badge -join ' ');sender=($fields.sender -join '');
-          mine=((Get-MessageSide $nodes) -eq 'self')}
-}
-function Get-MessageSide($nodes){
- # The outer message container owns the row, even if it quotes another message.
- foreach($node in $nodes){
-   $classes=$node.Cached.ClassName -csplit '\s+'
-   if($classes -ccontains 'message-container'){
-     if($classes -ccontains 'message-container--self'){return 'self'}
-     break
-   }
- }
- foreach($node in $nodes){
-   $classes=$node.Cached.ClassName -csplit '\s+'
-   if($classes -ccontains 'msg-content-container'){
-     if($classes -ccontains 'container--others'){return 'other'}
-     if($classes -ccontains 'container--self'){return 'self'}
-     break
-   }
- }
- return 'unknown'
+          mine=($outerSelf -or $contentSelf)}
 }
 function One($nodes,$cls){
  $hits=@(foreach($node in $nodes){if($node.Cached.ClassName -cmatch "(^| )$cls( |$)"){$node}})

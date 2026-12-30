@@ -45,38 +45,25 @@ class Tests(unittest.TestCase):
                 self.assertEqual(popen.call_args.args[0][1:], ["--window-size=1200,800", "--app=http://localhost/"])
 
     def test_window_guard_lifecycle(self):
-        for args in ([], ["--demo"]):
-            with self.subTest(args=args), patch("chat.Worker") as worker, \
-                    patch("chat.window_guard") as guard, patch("chat.launch"), \
-                    patch("chat.server") as http:
-                def running():
-                    if args != ["--demo"]:
-                        guard.return_value.__enter__.assert_called_once()
-                        guard.return_value.__exit__.assert_not_called()
-                    return
-                http.return_value.__enter__.return_value.serve_window.side_effect = running
-                main(args)
-                if args == ["--demo"]:
-                    worker.assert_not_called()
-                    guard.assert_not_called()
-                else:
-                    self.assertRegex(http.call_args.args[0].caption, r"^MimicQQ [a-f0-9]{10}$")
-                    self.assertEqual(worker.call_args.kwargs["web_caption"],
-                                     http.call_args.args[0].caption)
-                    guard.assert_called_once_with(worker.return_value)
-                    guard.return_value.__exit__.assert_called_once()
-                    worker.return_value.proc.terminate.assert_called_once()
-                    worker.return_value.proc.wait.assert_called_once()
+        with patch("chat.Worker") as worker, patch("chat.window_guard") as guard, \
+                patch("chat.launch"), patch("chat.server") as http:
+            def running():
+                guard.return_value.__enter__.assert_called_once()
+                guard.return_value.__exit__.assert_not_called()
+            http.return_value.__enter__.return_value.serve_window.side_effect = running
+            main([])
+            caption = http.call_args.args[0].caption
+            self.assertRegex(caption, r"^MimicQQ [a-f0-9]{10}$")
+            self.assertEqual(worker.call_args.kwargs["web_caption"], caption)
+            guard.assert_called_once_with(worker.return_value)
+            guard.return_value.__exit__.assert_called_once()
+            worker.return_value.proc.terminate.assert_called_once()
+            worker.return_value.proc.wait.assert_called_once()
 
     def setUp(self):
         self.fake = Fake()
         self.bridge = Bridge(self.fake)
         self.client = Client(self.bridge)
-
-    def test_demo(self):
-        self.assertEqual(Client().request(dict(op="state")), {"demo":True})
-        with self.assertRaises(ValueError):
-            Client().request(dict(op="send"))
 
     def test_unknown_chat_blocked(self):
         state = self.client.request(dict(op="state"))
@@ -189,7 +176,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(result["state"]["current"], uid("B" if late else "A"))
 
     def test_last_window_disconnect_and_reload(self):
-        with server(Client()) as http:
+        with server(self.client) as http:
             thread = threading.Thread(target=http.serve_window, daemon=True)
             thread.start()
             def connect():

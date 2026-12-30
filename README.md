@@ -1,71 +1,23 @@
-# MimicQQ · 拟态QQ
+# MimicQQ · 拟态 QQ
 
-在 Windows 上使用已登录的官方 QQNT 收发文字。需要 Python 3.10+ 和系统 Windows PowerShell 5.1。独立聊天窗口优先使用 Edge，其次是 Chrome。只有 VS Code 桥接和 OneBot 测试需要安装 `websockets`。
+将QQ拟态为常用办公软件——工位聊天，无压摸鱼。目前支持chatGPT风味客户端、嵌入VScode。未来会拓展更多办公软件（Excel、邮件等）
 
-## 选择入口
+**基于官方QQNT，纯界面操作，安全无风险。**
+MimicQQ 不登录账号、不直连 QQ 服务器、不注入客户端、不读写 QQ 进程内存。前端与桥接服务只在本机通信，登录和消息收发由官方 QQ 完成。
 
-先打开一个官方 QQ 主窗口并选好会话。独立窗口和 VS Code 桥接任选一个运行。建议首次使用自己的文件传输会话验证。
+## chatGPT风味聊天窗口
 
-| 入口 | 用途 |
-|---|---|
-| `Chat.cmd` | 独立聊天窗口。点击会话或选中搜索结果直接切换 QQ，可能改变已读状态。按回车或点击发送直接提交，无二次确认 |
-| `VSCode.cmd` | 向 VS Code 插件提供本机 OneBot 接口，需要在 QQ 手动选中目标会话 |
-| `tests/FocusTest.cmd` | 测试从 VS Code 切到 QQ 再恢复焦点，不输入、不发送 |
-| `RestoreQQ.cmd` | 异常退出后找回停在屏幕角落的 QQ |
+需要 Windows、Python 3.10+、Windows PowerShell 5.1 和 Edge 或 Chrome。
 
-独立窗口每次启动时以 1200 × 800 像素居中打开，可手动调整大小。屏幕可用空间不足时按可用区域缩小。独立窗口支持通过“搜索聊天”（Ctrl+K）选择已加载的会话，也支持置顶、筛选和深浅色切换。点击顶部会话名可标记群聊或联系人。自己发出的文字显示为右侧气泡，其他消息和方向未知的消息靠左显示。刷新页面会丢失本页草稿、分类和置顶。
+1. 打开并登录官方 QQ，只保留一个主窗口，选中一个会话。
+2. 双击 **`Chat.cmd`**。在左侧选择会话，或按 **Ctrl+K** 搜索已加载的会话。
 
-聊天区按 QQ 提供的信息分行显示。时间居中独占一行，等级和头衔共用一行，昵称和正文各占一行。缺少的字段自动省略。复制按钮只复制正文。
+启动后 QQ 会停在屏幕外面。按 **Ctrl+Alt+Q** 调回或收起 QQ。关闭聊天窗口后自动还原，异常退出可双击 `RestoreQQ.cmd`。
 
-## 窗口与退出
+切换会话会同步操作 QQ，可能标为已读。切换或发送期间会短暂聚焦于屏幕外的 QQ 窗口。
 
-- `Chat.cmd` 和 `VSCode.cmd` 启动时会保存 QQ 窗口状态，停放在最右侧显示器的右下角，只保留 **1×1 个物理像素**。停放时将高度增至至少 3200 像素，调回时还原尺寸。快捷键注册失败时保持原位。
-- 按 **Ctrl+Alt+Q** 调回 QQ，再按一次记住当前位置并停回角落。切换会话时 QQ 保持原位，MimicQQ 窗口大小不限。
-- 窗口管理运行时，手动最小化 QQ 会自动将它展开并停回角落，无需按快捷键。正常调回的窗口会留在原位，直到再次最小化或按快捷键。
-- 切换和发送仍可能短暂占用焦点。切换期间请勿打字或移动窗口，继续输入前先确认焦点。异常时可提供脱敏的 `[Open]` 日志。
-- `Chat.cmd` 使用 `pythonw.exe` 在后台运行。双击时命令行窗口可能一闪而过。关闭最后一个聊天窗口约 1 秒后服务退出，自动还原停放中的 QQ。刷新或最小化不会主动退出。仅使用 VS Code 桥接时，在控制台按 **Ctrl+C** 退出。若 QQ 缩到托盘，请先从托盘打开主窗口。
-- QQ 重启或代码更新后请重新启动桥接。换号前请退出桥接，并隔离插件缓存。
-- 窗口恢复记录只保存在 `%LOCALAPPDATA%\MimicQQ\window.json`。若服务异常退出后 QQ 仍停在角落，可运行 `RestoreQQ.cmd` 恢复窗口。
+## 可选 · 在 VS Code 里聊天
 
-## 切换和发送
+先关闭独立窗口。安装 [OneBot QQ · Native Chat](https://marketplace.visualstudio.com/items?itemName=LimeLisest.limelisest-napcat-qq) 扩展，运行 `python -m pip install websockets==17.4`。
 
-切换时先显示最近浏览的缓存，等官方 QQ 的标题匹配后再允许发送。后台刷新会优先让出执行机会。点击发送后，右侧气泡先显示“发送中…”，QQ 清空草稿后显示“等待 QQ 同步”。读取到匹配的本人消息后移除这个标记，不能据此判定对方已收到。长时间未匹配到消息时请核对官方 QQ，避免重复发送。
-
-## 翻页与缓存
-
-- 独立窗口中，滚动到会话列表上下边缘可继续加载会话。滚动到消息顶部可加载更早的消息，也可以点击列表边缘的加载按钮。搜索范围为已加载的会话。
-- 翻阅历史时，官方 QQ 的消息列表也会滚动。点击右下角的向下箭头回到最新消息。浏览旧记录时可能看不到实时新消息。
-- 进程内最多缓存 500 个会话、每个会话 500 条消息、合计 20,000 条消息。原始文本和显示文本按 UTF-8 合计不超过 50 MiB。实际内存还包括界面和数据结构。关闭服务释放缓存，聊天记录不写入本地数据库。
-
-## 收发限制
-
-仅同步当前会话已渲染的文字，其他会话可能只显示缓存。重名会话会被过滤，显示名不能证明账号身份。图片、引用和文件暂不支持。滚动和重复文字可能导致漏报或重复。若读不到控件，可按 Win+Ctrl+Enter 开启讲述人，点入 QQ 后再关闭。
-
-发送前确认前端在前台、目标会话正确且 QQ 无旧草稿。只支持单行 1–200 个可打印字符。操作中暂停输入和切窗。草稿清空不能证明送达，若结果不确定，请先核对 QQ 草稿和聊天记录，勿直接重发。
-
-## VS Code 插件
-
-1. 运行 `python -m pip install websockets==17.4`，安装 OneBot QQ · Native Chat 扩展（已适配 0.2.24）。
-2. 双击 `VSCode.cmd`，等控制台出现 Chats 和 Messages。运行插件命令“QQ: 设置”，填写 `ws://127.0.0.1:3101` 和本次启动生成的 Token。每次重启需更新 Token。
-3. 在 QQ 选好会话，等待一次轮询，在插件打开同名好友并加载历史。群聊也会显示为好友。插件中的发言人和时间为临时映射，自己发送的文字可能重复显示。
-
-## 诊断与测试
-
-- 焦点测试前打开自己的文件传输会话并清空草稿，运行 `tests/FocusTest.cmd`，按提示在 5 秒内点进 VS Code 空白编辑区，等测试结束再打字。核对焦点和插入点。
-- 反馈问题仅提供脱敏后的 `[Focus]`、`[Send]` 或 `[Window]` 行，不提供 Token、会话名称或聊天内容。
-- 模拟测试在工程根目录运行，不连接真实 QQ。
-
-```powershell
-python -B tests/test_chat.py
-python -B tests/test_bridge.py
-python -B tests/test_window.py
-python -B tests/test_paging.py
-powershell.exe -NoProfile -Command "& ([scriptblock]::Create((Get-Content tests/test_names.ps1 -Raw)))"
-powershell.exe -NoProfile -Command "& ([scriptblock]::Create((Get-Content tests/test_focus.ps1 -Raw)))"
-```
-
-如已安装 Node.js、Playwright 和 Edge，可运行 `node tests/test_actions.js` 验证模拟切换、连续发送和异常处理。日常运行客户端不需要这些测试依赖中的 Node.js 和 Playwright。
-
-[项目说明](PROJECT.md) · [焦点与耗时诊断](FOCUS.md)
-
-
+双击 `VSCode.cmd`，在命令面板运行「QQ: 设置」，填写 `ws://127.0.0.1:3101` 和控制台本次生成的 Token。先在官方 QQ 选中会话，再打开插件中的同名好友。按 **Ctrl+C** 退出桥接服务。

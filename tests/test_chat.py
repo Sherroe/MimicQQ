@@ -239,6 +239,12 @@ class Tests(unittest.TestCase):
         updated=self.client.request(dict(op="state"))["messages"]
         self.assertEqual(updated,[dict(first,sender="Video author")])
         action=dict(op="video",id=uid("A"),message=first["id"],index=0)
+        with patch.object(self.bridge,"worker",side_effect=RuntimeError("Media DPI unavailable")) as worker:
+            self.assertEqual(self.client.request(action|dict(op="thumbnail",kind="video")),dict(ok=False))
+            blocked=self.client.request(action)
+            self.assertFalse(blocked["ok"])
+            self.assertIn("已取消打开视频",blocked["problem"])
+            self.assertEqual(worker.call_count,2)
         with patch.object(self.bridge,"worker",side_effect=RuntimeError("Media expired")) as worker:
             self.assertEqual(self.client.request(action|dict(op="thumbnail",kind="video")),dict(ok=False))
             worker.assert_called_once_with(op="thumbnail",kind="video",title="A",session="1",rowId="row",

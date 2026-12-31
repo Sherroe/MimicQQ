@@ -82,6 +82,7 @@ OPEN_ERRORS = {
 }
 
 MEDIA_ERRORS = {
+    "Media DPI unavailable": "无法统一屏幕缩放坐标，已取消打开图片以避免误点。",
     "Media expired": "QQ 已更新这条消息，请刷新后再点图片。",
     "Media outside message list": "图片已移出 QQ 当前消息页，请重新加载该页。",
     "Media moved": "QQ 消息还在滚动，请等位置稳定后再点图片。",

@@ -1,7 +1,6 @@
 ﻿$ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -124,7 +123,13 @@ public static class NativeQQ {
  [StructLayout(LayoutKind.Sequential)] struct Point { public int x,y; }
  [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
  [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int size; public Rect screen,work; public int flags; }
+ static readonly IntPtr PerMonitorV2=new IntPtr(-4);
  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ public static bool UsePhysicalPixels(){
+  // Keep this worker thread in the same context from UIA discovery through Win32.
+  try { return SetThreadDpiAwarenessContext(PerMonitorV2)!=IntPtr.Zero; }
+  catch(EntryPointNotFoundException) { return false; }
+ }
  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point point);
  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Rect rect);
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect rect);
@@ -132,7 +137,7 @@ public static class NativeQQ {
  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
  [DllImport("user32.dll")] static extern uint GetClassLongW(IntPtr h,int index);
  public static bool IsParked(IntPtr main){
-  IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+  IntPtr old=SetThreadDpiAwarenessContext(PerMonitorV2);
   if(old==IntPtr.Zero)return false;
   try {
    Rect r;
@@ -144,7 +149,7 @@ public static class NativeQQ {
  }
  public static bool MediaClick(IntPtr main,IntPtr renderer,IntPtr origin,int x,int y,bool video){
   // UIA reports physical screen pixels, even for a parked window. Never move the cursor.
-  IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+  IntPtr old=SetThreadDpiAwarenessContext(PerMonitorV2);
   if(old==IntPtr.Zero)return false;
   try {
    Point p=new Point{x=x,y=y}; Rect bounds;
@@ -163,7 +168,7 @@ public static class NativeQQ {
  public static bool PlaceViewer(IntPtr viewer,IntPtr main,IntPtr origin,uint pid,uint viewerPid){
   if(viewer==main || viewer==IntPtr.Zero || Owner(viewer)!=viewerPid || Owner(main)!=pid ||
      !IsWindowVisible(viewer) || IsIconic(viewer))return false;
-  IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+  IntPtr old=SetThreadDpiAwarenessContext(PerMonitorV2);
   if(old==IntPtr.Zero)return false;
   try {
    MonitorInfo info=new MonitorInfo(); info.size=Marshal.SizeOf(info);
@@ -190,6 +195,10 @@ public static class NativeQQ {
  }
 }
 "@
+if(![NativeQQ]::UsePhysicalPixels()){
+ [Console]::Error.WriteLine('[DPI] Per-Monitor V2 unavailable on the worker thread.')
+}
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $scope=[Windows.Automation.TreeScope]::Descendants
 $all=[Windows.Automation.Condition]::TrueCondition
 $classCache=[Windows.Automation.CacheRequest]::new()
@@ -1309,6 +1318,10 @@ function Wait-QQAttachment($win,$req,$h,$renderer,$editor,$beforeId,$paste,$prog
  throw 'Attachment unconfirmed'
 }
 function ProcessRequest($req){
+ # DPI awareness is thread-local. Reapply before any UIA or window lookup.
+ if(![NativeQQ]::UsePhysicalPixels() -and $req.op -in @('picture','video','thumbnail')){
+   throw 'Media DPI unavailable'
+ }
  $preparation=[Diagnostics.Stopwatch]::StartNew()
  if($req.op -notin @('read','thumbnail')){$script:lastRead=$null}
  if($req.op -in @('send','attachment','focus-test','open','picture','video')){

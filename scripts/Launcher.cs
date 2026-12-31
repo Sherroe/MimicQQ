@@ -97,7 +97,7 @@ internal static class Launcher {
             child.WaitForExit();
             switch (child.ExitCode) {
                 case 0: return 0;
-                case 21: return Error("请先登录官方 QQ，只保留一个 QQ 主窗口，选中一个会话后再启动。");
+                case 21: return Error("请先登录官方 QQ，只保留一个 QQ 主窗口并打开聊天页。");
                 case 22: return Error("无法读取 QQ 窗口。请检查 QQ 和 Windows PowerShell 是否正常运行。");
                 case 23: return Error("未找到 Microsoft Edge 或 Google Chrome。请安装其中一个浏览器。");
                 default:

@@ -91,6 +91,47 @@ class Tests(unittest.TestCase):
                 self.client.request(dict(op=op, id=uid("C"), text="hello"))
         self.assertEqual(self.fake.calls, [])
 
+    def test_start_without_selection_then_open_paged_contact(self):
+        initial=dict(session="1", title=None, contactsOnly=True, rows=["A","B"], unread=[3,0],
+                     messages=[], offset=None, position=20)
+        with patch.object(self.bridge,"worker",return_value=initial) as worker:
+            state=self.client.request(dict(op="state"))
+            worker.assert_called_once_with(op="read")
+            self.assertEqual(state["error"],"")
+            self.assertIsNone(state["selected"])
+            self.assertIsNone(state["current"])
+            self.assertFalse(state["messages"])
+            self.assertFalse(self.bridge.history)
+            self.assertEqual(state["pages"],["previous","contacts"])
+            self.assertEqual(state["chats"][0],dict(id=uid("A"),name="A",unread=3))
+            for op in ("send","reply","picture","thumbnail","video","page"):
+                with self.assertRaises(ValueError):
+                    self.client.request(dict(op=op,id=uid("A"),text="test",direction="older"))
+            self.assertEqual(worker.call_count,1)
+            worker.return_value=dict(rows=["D"],unread=[7],position=100)
+            page=self.client.request(dict(op="page",direction="contacts",id=None))
+            worker.assert_called_with(op="page",direction="contacts",session="1",title=None,position=20)
+            self.assertEqual(page["chats"][-1]["unread"],7)
+            worker.return_value=dict(opened=True,title="D",session="1")
+            opened=self.client.request(dict(op="open",id=uid("D")))
+            worker.assert_called_with(op="open",session="1",previous=None,title="D",position=100)
+            self.assertTrue(opened["ok"])
+            self.assertEqual(opened["state"]["current"],uid("D"))
+            self.assertFalse(self.bridge.contacts_only)
+            worker.return_value=dict(session="1",title="D",rows=["D"],messages=[self.fake.row("hello")])
+            state=self.client.request(dict(op="state",id=uid("D")))
+            self.assertEqual(state["messages"][0]["text"],"hello")
+
+    def test_failed_read_cannot_authorize_first_open(self):
+        initial=dict(session="1",title=None,contactsOnly=True,rows=["A"],messages=[])
+        with patch.object(self.bridge,"worker",side_effect=[initial,RuntimeError("QQ window changed")]) as worker:
+            self.client.request(dict(op="state"))
+            self.assertTrue(self.client.request(dict(op="state"))["error"])
+            for op in ("page","open"):
+                with self.assertRaises(ValueError):
+                    self.client.request(dict(op=op,direction="contacts",id=uid("A")))
+            self.assertEqual(worker.call_count,2)
+
     def test_switch_and_send(self):
         self.client.request(dict(op="state"))
         send = dict(op="send", id=uid("B"), text="hello")
@@ -172,6 +213,12 @@ class Tests(unittest.TestCase):
             self.assertIn("引用",self.client.request(action)["problem"])
             self.assertEqual(worker.call_count,2)
             self.assertEqual(worker.call_args.kwargs["op"],"reply")
+            worker.side_effect=RuntimeError("Reply author mismatch")
+            stopped=self.client.request(action)
+            self.assertFalse(stopped["ok"])
+            self.assertIn("原消息作者",stopped["problem"])
+            self.assertIn("未点击发送",stopped["problem"])
+            self.assertEqual(worker.call_count,3)
 
     def test_picture_targets_and_stale_requests(self):
         def picture(row, *ids):

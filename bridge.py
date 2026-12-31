@@ -9,6 +9,7 @@ APP_NAME = "MimicQQ"
 APP_VERSION = "0.4.0"
 RESTORE_TOOL = "RestoreQQ.exe" if os.environ.get("MIMICQQ_PORTABLE") == "1" else "RestoreQQ.cmd"
 MAX_CHATS, PER_CHAT, MAX_MESSAGES, MAX_BYTES = 500, 500, 20_000, 50*1024*1024
+LATEST_OFFSET = 99.99999
 ids = itertools.count(int(time.time()))
 def uid(name):
     return int(hashlib.sha256(name.encode()).hexdigest()[:12],16)+10000
@@ -46,7 +47,7 @@ class Message:
                     sender=dict(user_id=key, nickname=name),
                     message=[dict(type="text", data=dict(text=self.raw))])
 
-def matching_rows(previous, records, shared):
+def matching_rows(previous, records, shared, known_text=()):
     """Bodies already align. Require evidence before accepting changes in QQ's labels."""
     anchors=set()
     required=0
@@ -91,6 +92,8 @@ def matching_rows(previous, records, shared):
             # Rebuilt images alone need a text anchor. A partial name or
             # missing timestamp needs two distinct unchanged text messages.
             required=max(required,1 if message.raw==row["raw"] else 2)
+    if len(anchors)<required:
+        anchors.update(known_text)
     return len(anchors)>=required
 
 
@@ -106,10 +109,51 @@ def merge_badge(previous, current):
     return f"{level or old_level} {title or old_title}".strip()
 
 
-def merge_messages(previous, records, older, page_offset=None):
-    """Align contiguous windows, including a page contained inside cached history."""
-    if not records:
-        return previous, []
+def unique_positions(values):
+    """A repeated ID cannot identify a particular occurrence."""
+    positions = {}
+    for i, value in enumerate(values):
+        if value:
+            positions[value] = None if value in positions else i
+    return positions
+
+
+def identity_matches(previous, records, old, new):
+    """Map incoming indices to cached indices, preferring unique QQ item IDs."""
+    items = unique_positions(m.item_id for m in previous)
+    matches = {}
+    for item, j in unique_positions(r.get("itemId") for r in records).items():
+        i = items.get(item)
+        if i is not None and j is not None:
+            matches[j] = i
+
+    def ordered(pairs):
+        indices = [pairs[j] for j in sorted(pairs)]
+        return all(i < k for i,k in zip(indices,indices[1:]))
+
+    if not ordered(matches):
+        return {}
+    if len(matches) == min(len(previous),len(records)):
+        return matches
+
+    # UIA can recycle runtime IDs. Never let one override a QQ item match.
+    rows = unique_positions(m.row_id for m in previous)
+    live = {}
+    taken = set(matches.values())
+    for row, j in unique_positions(r.get("rowId") for r in records).items():
+        i = rows.get(row)
+        if i is None or j is None or j in matches or i in taken:
+            continue
+        if previous[i].item_id and records[j].get("itemId"):
+            continue
+        if old[i] == new[j]:
+            live[j] = i
+    combined = matches | live
+    return combined if ordered(combined) else matches
+
+
+def align_messages(previous, records, older):
+    """Return the old slice covered by this page and its new-to-old row matches."""
     shared={m.row_id for m in previous if m.row_id}.intersection(r.get("rowId") for r in records)
     previews=shared.intersection(
         {m.row_id for m in previous if m.display.get("preview")} |
@@ -118,6 +162,46 @@ def merge_messages(previous, records, older, page_offset=None):
          (m.display["text"],len(m.pictures),len(m.videos)) for m in previous]
     new=[r["rowId"] if r.get("rowId") in previews else
          (r["text"],len(r.get("pictures",())),len(r.get("videos",()))) for r in records]
+
+    matches = identity_matches(previous, records, old, new)
+    if matches:
+        # Already aligned plain text still supplies evidence for neighboring
+        # rows whose runtime IDs changed (notably images without item IDs).
+        known_text = {previous[i].raw for j,i in matches.items()
+                      if previous[i].raw == records[j]["raw"]
+                      and not (previous[i].pictures or previous[i].videos
+                               or previous[i].display.get("preview") or records[j].get("preview"))}
+
+        def extend(j, i, step, limit):
+            # Validate a whole run together: partial names and rebuilt images
+            # may need the neighboring unchanged text as evidence.
+            pairs = []
+            for _ in range(limit):
+                j += step
+                i += step
+                if old[i] != new[j]:
+                    break
+                if previous[i].item_id and records[j].get("itemId"):
+                    break  # All reliable item matches are already accounted for.
+                pairs.append((j,i))
+            if pairs and matching_rows([previous[i] for _,i in pairs],
+                                       [records[j] for j,_ in pairs],shared,known_text):
+                matches.update(pairs)
+                return len(pairs)
+            return 0
+
+        # Inside two ordered anchors the live page is authoritative, even
+        # when a row disappeared or was inserted. Keep both off-page ends.
+        bounds = [(-1,-1), *sorted(matches.items()), (len(new),len(old))]
+        for (j0,i0),(j1,i1) in zip(bounds,bounds[1:]):
+            gap = min(j1-j0,i1-i0)-1
+            if gap and j0 >= 0:
+                gap -= extend(j0,i0,1,gap)
+            if gap and j1 < len(new):
+                extend(j1,i1,-1,gap)
+        return min(matches.values()), max(matches.values())+1, matches
+
+    # With no reliable ordering, retain the conservative contiguous overlap.
     start=-len(new) if older else len(old)
     best=0
     offsets=range(1-len(new),len(old))
@@ -128,14 +212,34 @@ def merge_messages(previous, records, older, page_offset=None):
                 continue
             start,best=i,right-left
             if best==min(len(old),len(new)): break
-    merged=previous[:max(0,start)]
+    left=max(0,start)
+    right=min(len(old),start+len(new))
+    return left,right,{i-start:i for i in range(left,right)}
+
+
+def merge_messages(previous, records, older, page_offset=None):
+    """Refresh a window of history and report only additions beyond the old tail."""
+    if not records:
+        return previous, []
+    left,right,matches=align_messages(previous,records,older)
+    last_match=max(matches,default=-1)
+    # A withdrawn tail has no later common row to bound the change. Only
+    # replace it when QQ reports the bottom and supplies a new identified tail.
+    if (matches and right<len(previous) and not older
+            and page_offset is not None and page_offset>=LATEST_OFFSET
+            and last_match+1<len(records)
+            and all(row.get("itemId") for row in records[last_match:])
+            and previous[right-1].item_id==records[last_match]["itemId"]):
+        right=len(previous)
+    merged=previous[:left]
+    at_tail=right==len(previous) and not older
     fresh=[]
-    for i,row in enumerate(records,start):
+    for j,row in enumerate(records):
         display={key:row[key] for key in ("stamp","badge","sender","text","mine")}
         if row.get("preview"):
             display["preview"]=True
-        if 0<=i<len(previous):
-            prior=previous[i]
+        if j in matches:
+            prior=previous[matches[j]]
             header=prior.display
             same_item=prior.item_id and prior.item_id==row.get("itemId")
             same_row=prior.row_id and prior.row_id==row.get("rowId")
@@ -150,7 +254,7 @@ def merge_messages(previous, records, older, page_offset=None):
             msg=Message(next(ids) if changed else prior.id,prior.time,row["raw"],display,0)
         else:
             msg=Message(next(ids),int(time.time()),row["raw"],display,0)
-            if i>=len(previous): fresh.append(msg)
+            if at_tail and j>last_match: fresh.append(msg)
         msg.row_id=row.get("rowId","")
         msg.item_id=row.get("itemId","")
         msg.size=len(msg.row_id)+len(msg.item_id)+len(msg.raw.encode())
@@ -166,7 +270,7 @@ def merge_messages(previous, records, older, page_offset=None):
             if row.get("quoteCount"):
                 display["quoteCount"]=row["quoteCount"]
         merged.append(msg)
-    merged.extend(previous[max(0,start+len(new)):])
+    merged.extend(previous[right:])
     return merged,fresh
 
 
@@ -247,11 +351,12 @@ class Bridge:
         self.unread={}
         self.session=None
         self.current=None
+        self.contacts_only=False
         self.error=""
         self.positions={}
         self.visible=set()
         self.first=self.last=None
-        self.offset=100
+        self.offset=None
         self.payload=0
         self.empty=set()
 
@@ -300,21 +405,25 @@ class Bridge:
         with self.lock:
             if direction:
                 k=self.current
-                if k is None: raise RuntimeError("No active chat")
-                req=dict(op="page", direction=direction, title=self.names[k], session=self.session)
+                if k is None and not (self.contacts_only and direction in ("contacts","previous")):
+                    raise RuntimeError("No active chat")
+                req=dict(op="page", direction=direction, title=self.names.get(k), session=self.session)
                 if direction in ("contacts","previous"):
                     before=direction=="previous"
                     position=self.first if before else self.last
                     page=self.worker(**req,position=position or 0)
                     self.remember_contacts(page["rows"],page["position"],active=k,prepend=before,
                                            unread=page.get("unread"))
-                    if k not in self.names:
+                    if k is not None and k not in self.names:
                         self.current=None
                         raise RuntimeError("Select a unique chat in recent list")
                     return []
                 s=self.worker(**req)
                 if s["title"]!=self.names[k]: raise RuntimeError("Chat changed")
             else:
+                # Only a successful read may authorize opening the first chat.
+                # A missing current chat after a worker error is not sufficient.
+                self.contacts_only=False
                 if interrupt is not None and self.current is not None:
                     try:
                         s=self.worker(op="read",background=True,interrupt=interrupt)
@@ -334,13 +443,20 @@ class Bridge:
             if self.session is None: self.session=s["session"]
             if self.session!=s["session"]: raise RuntimeError("QQ restarted. Restart bridge.")
             n=s["title"]
+            if n is None:
+                if direction or s.get("contactsOnly") is not True:
+                    raise RuntimeError("Open a chat first")
+                self.visible=self.remember_contacts(s["rows"],s.get("position"),unread=s.get("unread"))
+                self.offset=None
+                self.contacts_only=True
+                return []
             k=uid(n)
             self.visible=self.remember_contacts(s["rows"],s.get("position"),active=k,unread=s.get("unread"))
             if self.names.get(k)!=n: raise RuntimeError("Select a unique chat in recent list")
             self.offset=s.get("offset")
             records=s["messages"]
             previous=self.history.get(k,[])
-            older=direction=="older" or (not direction and self.offset is not None and 0<=self.offset<99.99999)
+            older=direction=="older" or (not direction and self.offset is not None and 0<=self.offset<LATEST_OFFSET)
             messages,fresh=merge_messages(previous,records,older,self.offset)
             incremental=k in self.history and (k in self.empty or not previous or len(fresh)<len(records))
             if records: self.empty.discard(k)

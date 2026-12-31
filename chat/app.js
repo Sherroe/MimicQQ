@@ -514,7 +514,7 @@ function render(){
  $('mode').textContent=problem?'连接异常':'已连接';
  const pending=outbox.filter(m=>m.chat===selected);
  const messages=[...(cache.get(selected)||[]),...pending];
- const key=JSON.stringify([selected,messages,problem,other,!!c,pages]);
+ const key=JSON.stringify([selected,messages,problem,other,!!c,pages,busy&&!messages.length]);
  if(signature!==key||!editable())hidePreview();
  if(signature!==key){
    const bottom=!signature||(!paging&&nearBottom());
@@ -527,8 +527,9 @@ function render(){
    if(!messages.length){
      const empty=node('div','','empty');
      empty.append(icon('logo'),node('h2',!c?'MimicQQ':c.name),
-       node('p',problem||(busy?'正在打开会话…':!c?'从左侧选择一个会话':other?'该会话还没有可用的本地记录。':'暂无消息。')));
+       node('p',problem||(busy?'正在打开会话…':!c?'从会话列表选择一个聊天':other?'该会话还没有可用的本地记录。':'暂无消息。')));
      if(problem)empty.append(button('重新连接',refresh));
+      else if(!c&&chats.length)empty.append(button('搜索会话',search));
      thread.append(empty);
    }
    if(bottom)toBottom();else restore();

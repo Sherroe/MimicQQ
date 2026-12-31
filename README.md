@@ -13,8 +13,8 @@ MimicQQ 不登录账号、不直连 QQ 服务器、不注入客户端、不读�
 
 需要 Windows PowerShell 5.1、[Python 3.10+](https://www.python.org/downloads/windows/) 和 Edge 或 Chrome。建议安装 Python 时勾选添加到 PATH。
 
-1. 下载并解压项目，打开已登录的官方 QQ 客户端，只保留一个主窗口并选中会话。
-2. 双击 **`Chat.cmd`**，启动后会隐藏官方 QQ 客户端，请勿退出 QQ 客户端进程。
+1. 下载并解压项目，登录官方 QQ，打开聊天页并只保留一个主窗口，无需预先选择会话。
+2. 双击 **`Chat.cmd`**，启动后会隐藏官方 QQ 客户端，请勿退出 QQ 客户端进程。已选中的会话会继续显示。若未选中会话，可在 MimicQQ 的列表中选择或搜索会话。
 3. 按 **Ctrl+Alt+Q** 可以临时显示或隐藏 QQ 客户端。如果遇到异常退出且官方 QQ 客户端仍被隐藏，可双击 `RestoreQQ.cmd`。
 
 ## VS Code 聊天插件

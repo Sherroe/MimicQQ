@@ -62,8 +62,9 @@ def attachment_problem(exc):
 SEND_ERRORS = {
     "Reply expired": "原消息不在 QQ 当前页或内容已变化，未发送。请重新加载后选择回复。",
     "Reply unavailable": "未找到 QQ 的引用菜单，未发送。请检查这条消息是否支持引用。",
+    "Reply author mismatch": "QQ 引用中的昵称或 @ 与原消息作者不匹配，未点击发送。请按 Ctrl+Alt+Q 核对引用。",
     "Reply mismatch": "未能核对 QQ 的引用和正文，未点击发送。请按 Ctrl+Alt+Q 检查草稿。",
-    "Reply draft exists": "QQ 输入框已有草稿，请先在 QQ 中处理后再回复。",
+    "Reply draft exists": "QQ 输入框已有草稿，请先在 QQ 中处理正文、引用和 @，再重新回复。",
     "Send button unavailable": "未能确认 QQ 发送按钮可用，未点击发送。请核对 QQ 草稿。",
     "QQ renderer unavailable": "无法定位 QQ 输入窗口，尚未输入或发送。请检查官方 QQ 后再试。",
     "Lost focus. Check QQ draft before continuing.": "QQ 输入框在提交前失去焦点，未点击发送。请按 Ctrl+Alt+Q 核对草稿。",
@@ -121,7 +122,7 @@ class Client:
                 raise
             problem = {
                 "QQ restarted. Restart bridge.": "QQ 窗口已变化，请重启 MimicQQ。",
-                "Open exactly one official QQ main window": "请打开一个 QQ 主窗口，选择会话后重试。",
+                "Open exactly one official QQ main window": "请先登录官方 QQ，只保留一个主窗口并打开聊天页。",
                 "No contacts. Open QQ chats and enable Narrator once.":
                     "未读取到会话。请打开 QQ 聊天页，必要时开启一次 Windows 讲述人。",
             }.get(str(exc), "请在 QQ 中打开一个最近列表里名称唯一的会话。")
@@ -136,7 +137,7 @@ class Client:
         if len(b.names)<MAX_CHATS:
             if b.first is not None and b.first>0: pages.append("previous")
             if b.last is not None and b.last<100: pages.append("contacts")
-        if key==b.current and b.offset is not None and b.offset>=0:
+        if b.current is not None and key==b.current and b.offset is not None and b.offset>=0:
             if b.offset>0: pages.append("older")
             if b.offset<99.99999: pages.extend(("newer","latest"))
         return dict(caption=self.caption, current=b.current,
@@ -165,15 +166,18 @@ class Client:
                 if self.interactive.is_set():
                     return self.snapshot(key)
                 return self.state(key, background=data.get("background") is True)
-            if key not in b.names or b.current is None:
+            if b.current is None and not b.contacts_only:
                 raise ValueError
             if action=="page":
                 direction=data["direction"]
-                if direction not in ("contacts","previous","older","newer","latest"):
-                    raise ValueError
-                if direction not in ("contacts","previous") and key!=b.current:
+                if direction in ("contacts","previous"):
+                    if key not in b.names and not (key is None and b.contacts_only):
+                        raise ValueError
+                elif direction not in ("older","newer","latest") or b.current is None or key!=b.current:
                     raise ValueError
                 return self.state(key,direction)
+            if key not in b.names or (b.current is None and action!="open"):
+                raise ValueError
             if action=="thumbnail":
                 if self.interactive.is_set():
                     return dict(ok=False)
@@ -204,11 +208,12 @@ class Client:
                 position=b.positions.get(key) if key not in b.visible else None
                 try:
                     result=b.worker(op="open", title=b.names[key], session=b.session,
-                             previous=b.names[b.current],
+                             previous=b.names.get(b.current),
                              position=position)
                     if (result.get("opened") and result.get("title")==b.names[key]
                             and result.get("session")==b.session):
                         b.current=key
+                        b.contacts_only=False
                         b.offset=None
                         if position is not None:
                             b.visible.clear()

@@ -9,6 +9,11 @@ import bridge
 from chat import Client
 
 
+def identified(number, text, row=None):
+    return dict(text=text, raw=text, badge='', sender='', stamp='', mine=False,
+                itemId=str(10**18+number), rowId=row or f'row{number}')
+
+
 class Paging(unittest.TestCase):
     def setUp(self):
         self.title = 'A'
@@ -59,6 +64,80 @@ class Paging(unittest.TestCase):
         self.assertEqual(self.texts(),list('1234566'))
         self.assertEqual(self.texts(),list('1234566'))
         self.assertEqual(self.b.payload,14)
+
+    def test_removed_middle_row_and_new_tail_push_once(self):
+        a,b,c,d=[identified(i,t) for i,t in enumerate('ABCD')]
+        snapshot=self.worker('read')
+        snapshot['messages']=[a,b,c]
+        with patch.object(self.b,'worker',return_value=snapshot):
+            self.assertEqual(self.b.refresh(),[])
+            first=self.b.history[self.key]
+            # QQ rebuilt its UIA nodes and reused a runtime ID for another item.
+            snapshot['messages']=[dict(a,rowId='new'),dict(c,rowId=b['rowId']),d]
+            events=self.b.refresh()
+            self.assertEqual([event['raw_message'] for event in events],['D'])
+            current=self.b.history[self.key]
+            self.assertEqual([m.raw for m in current],list('ACD'))
+            self.assertEqual([m.id for m in current[:2]],[first[0].id,first[2].id])
+            self.assertEqual(current[-1].id,events[0]['message_id'])
+            self.assertEqual(self.b.refresh(),[])
+            self.assertEqual(self.b.payload,sum(m.size for m in current))
+
+    def test_text_change_and_backfill_are_not_new_events(self):
+        a,b,c,d=[identified(i,'ok') for i in range(4)]
+        saved,_=bridge.merge_messages([], [a,c],False)
+        changed=dict(c,text='updated',raw='updated',rowId='rebuilt')
+        rows,fresh=bridge.merge_messages(saved,[a,b,changed,d],False)
+        self.assertEqual([m.raw for m in rows],['ok','ok','updated','ok'])
+        self.assertEqual([m.id for m in rows[::2]],[m.id for m in saved])
+        self.assertEqual(len({m.id for m in rows}),4)
+        self.assertEqual(fresh,[rows[-1]])
+        again,fresh=bridge.merge_messages(rows,[a,b,changed,d],False)
+        self.assertEqual(again,rows)
+        self.assertFalse(fresh)
+
+    def test_changed_history_page_preserves_both_cached_edges(self):
+        a,b,c,d,e=[identified(i,t) for i,t in enumerate('ABCDE')]
+        saved,_=bridge.merge_messages([], [a,b,c,d,e],False)
+        replacement=identified(6,'C',row=c['rowId'])
+        rows,fresh=bridge.merge_messages(saved,[b,replacement,d],True)
+        self.assertEqual([m.raw for m in rows],list('ABCDE'))
+        self.assertEqual(rows[:2]+rows[3:],saved[:2]+saved[3:])
+        self.assertNotEqual(rows[2].id,saved[2].id)
+        self.assertFalse(fresh)
+
+    def test_live_row_ids_bridge_a_gap_without_item_ids(self):
+        a,b,c,d=[dict(identified(i,t),itemId='') for i,t in enumerate('ABCD')]
+        saved,_=bridge.merge_messages([], [a,b,c],False)
+        rows,fresh=bridge.merge_messages(saved,[a,c,d],False)
+        self.assertEqual([m.raw for m in rows],list('ACD'))
+        self.assertEqual(rows[:2],[saved[0],saved[2]])
+        self.assertEqual(fresh,[rows[-1]])
+
+    def test_live_text_anchors_rebuilt_image_without_item_id(self):
+        text=dict(identified(1,'anchor'),itemId='')
+        image=dict(identified(2,''),itemId='',raw='[picture]',pictures=['p'],parts=[0])
+        saved,_=bridge.merge_messages([], [image,text],False)
+        rebuilt=dict(image,rowId='new',pictures=['new-picture'])
+        rows,fresh=bridge.merge_messages(saved,[rebuilt,text],False)
+        self.assertEqual([m.row_id for m in rows],['new',text['rowId']])
+        self.assertEqual(rows[1].id,saved[1].id)
+        self.assertNotEqual(rows[0].id,saved[0].id)
+        self.assertFalse(fresh)
+
+    def test_replaced_tail_on_latest_page_does_not_block_later_events(self):
+        a,b,c,d,e=[identified(i,t) for i,t in enumerate('ABCDE')]
+        saved,_=bridge.merge_messages([], [a,b,c],False,100)
+        # The same partial read away from the bottom cannot invalidate C.
+        partial,fresh=bridge.merge_messages(saved,[b,d],True,40)
+        self.assertEqual([m.raw for m in partial],list('ABDC'))
+        self.assertFalse(fresh)
+        rows,fresh=bridge.merge_messages(saved,[b,d],False,100)
+        self.assertEqual([m.raw for m in rows],list('ABD'))
+        self.assertEqual(fresh,[rows[-1]])
+        rows,fresh=bridge.merge_messages(rows,[b,d,e],False,100)
+        self.assertEqual([m.raw for m in rows],list('ABDE'))
+        self.assertEqual(fresh,[rows[-1]])
 
     def test_thumbnail_seeks_recorded_page_and_never_substitutes_a_similar_image(self):
         def photo(number):

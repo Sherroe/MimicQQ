@@ -870,6 +870,18 @@ function Find-OpenTarget($tree,$name){
  if(!$hits.Count -or !$hits[0].Current.IsEnabled){throw 'Open target unavailable'}
  return $hits[0]
 }
+function Test-ContactsOnly($tree){
+ # A missing header alone could be a transient UIA failure during a switch.
+ $lists=0
+ foreach($node in $tree){
+   $cls=$node.Cached.ClassName
+   if($cls -cmatch '(^| )(chat-header__contact-name|ExEditor-qq-msg-editor|recent-contact-item--selected|ml-item|message)( |$)'){
+     return $false
+   }
+   if($cls -cmatch '(^| )recent-contact-list( |$)'){$lists++}
+ }
+ return $lists -eq 1
+}
 function Test-OpenComplete($tree,$target,$expected){
  # Chromium can publish the previous click only after the window is on a monitor.
  if(![string]::Equals((Title $tree),$expected,[StringComparison]::Ordinal)){return $false}
@@ -892,6 +904,7 @@ function Open-RecentChat($req,$win,$h,$title,$nodes,$origin,$ownerId){
  if(!$env:QQ_WEB_CAPTION){throw 'Select the chat in QQ first'}
  if("$h" -ne $req.session){throw 'QQ window changed'}
  if($title -cne $req.previous -and $title -cne $req.title){throw 'QQ chat title changed'}
+ $firstOpen=$null -eq $title
  if([NativeQQ]::IsIconic($h)){throw 'QQ still minimized'}
  if([NativeQQ]::MonitorFromWindow($h,0) -eq [IntPtr]::Zero){throw 'Restore QQ first'}
  $before=Get-EditorFocus $origin
@@ -900,25 +913,29 @@ function Open-RecentChat($req,$win,$h,$title,$nodes,$origin,$ownerId){
  try {
    Assert-Origin $origin $ownerId
    $stage='verify'
+   if($firstOpen){$nodes=Get-View $win $true}
    # A scrolled page may publish its rows after the scroll percentage changes.
    # Retry only the lookup. Never repeat Invoke.
    do {
+     if($firstOpen -and !(Test-ContactsOnly $nodes)){throw 'QQ chat title changed'}
      try {$target=Find-OpenTarget $nodes $req.title;break}
      catch {
        if($_.Exception.Message -ne 'Open target unavailable' -or
           $null -eq $req.position -or $timer.ElapsedMilliseconds -gt 900){throw}
        Start-Sleep -Milliseconds 50
        $nodes=Get-View $win $true
-       $liveHeader=One $nodes 'chat-header__contact-name'
+       if(!$firstOpen){$liveHeader=One $nodes 'chat-header__contact-name'}
      }
    } while($true)
-   if(Test-OpenComplete $nodes $target $req.title){
+   if(!$firstOpen -and (Test-OpenComplete $nodes $target $req.title)){
      $stage='synced'
    } else {
-     $editor=One $nodes 'ExEditor-qq-msg-editor'
      $invoke=$target.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
-     if(!(Test-QQEditorEmpty $editor)){throw 'Clear draft first'}
-     if(![string]::Equals((Title),$req.previous,[StringComparison]::Ordinal)){throw 'QQ chat title changed'}
+     if(!$firstOpen){
+       $editor=One $nodes 'ExEditor-qq-msg-editor'
+       if(!(Test-QQEditorEmpty $editor)){throw 'Clear draft first'}
+       if(![string]::Equals((Title),$req.previous,[StringComparison]::Ordinal)){throw 'QQ chat title changed'}
+     }
      if(![string]::Equals((Get-RecentName $target),$req.title,[StringComparison]::Ordinal)){throw 'Open target unavailable'}
      Assert-Origin $origin $ownerId
      $stage='invoke'
@@ -1087,16 +1104,25 @@ function Get-ReplyDraft($editor,$target){
  $heading=Read-ReplyText $name
  if($heading -notmatch '^(.+)[:：]$'){throw 'Reply mismatch'}
  $author=$Matches[1]
- if((!$author.Equals($target.author) -and !$author.Equals($target.sender)) -or
-    !(Read-ReplyText $content).Equals($target.body,[StringComparison]::Ordinal)){throw 'Reply mismatch'}
+ if(!(Read-ReplyText $content).Equals($target.body,[StringComparison]::Ordinal)){throw 'Reply mismatch'}
  # Group replies can insert a real mention after the quoted message.
  $prefix=$heading+"`n"+$target.body+"`n"
  $mention=''
  if($nodes.Cached.ClassName -cmatch '(^| )editor-el__at( |$)'){
    $at=One $nodes 'editor-el__at'
-   if(!(Read-ReplyText $at).Equals('@'+$author,[StringComparison]::Ordinal)){throw 'Reply mismatch'}
+   if(!(Read-ReplyText $at).Equals('@'+$author,[StringComparison]::Ordinal)){throw 'Reply author mismatch'}
    $mention=$at.GetRuntimeId() -join ','
    $prefix+='@'+$author+' '
+ }
+ if(!$author.Equals($target.author) -and !$author.Equals($target.sender)){
+   # QQ may shorten a hyphenated group card in both the quote and native @.
+   # Require both source labels to agree and match the entire final component.
+   $card=[string]$target.sender
+   $separator=$card.LastIndexOf('-')
+   if(!$mention -or !$card.Equals($target.author,[StringComparison]::Ordinal) -or
+      $separator -le 0 -or !$author.Equals($card.Substring($separator+1),[StringComparison]::Ordinal)){
+     throw 'Reply author mismatch'
+   }
  }
  $reply=@{prefix=$prefix;id=($wrapper.GetRuntimeId() -join ',');mention=$mention}
  Assert-ReplyDraft $editor $reply
@@ -1159,15 +1185,19 @@ function Start-QQReply($win,$req,$h,$r,$origin,$ownerId,$editor){
    throw 'Reply unavailable'
  }
  $timer.Restart()
+ $failure='Reply mismatch'
  do{
    Start-Sleep -Milliseconds 45
    if([NativeQQ]::Front() -notin @($origin,$h,$r) -or (Title) -cne $req.title){break}
    try{
      Assert-QQFocus $editor $h $r
      return Get-ReplyDraft $editor $target
-   }catch{} # Wait for the quote and mention. Never invoke a second time.
+   }catch{
+     # Wait for the quote and mention. Never invoke a second time.
+     if($_.Exception.Message -eq 'Reply author mismatch'){$failure='Reply author mismatch'}
+   }
  }while($timer.ElapsedMilliseconds -lt 1500)
- throw 'Reply mismatch'
+ throw $failure
 }
 function Get-ThumbnailTarget($req,$h,$tree){
  Confirm-Target $req $h (Title $tree) @(Read-Contacts $tree)
@@ -1702,9 +1732,15 @@ function ProcessRequest($req){
  if($req.op -in @('open','send','reply','attachment','page','picture','video')){Wait-QQWindow $h}
  $action=$req.op -in @('open','send','reply','attachment','focus-prepare','focus-test')
  $nodes=Get-View $win $action
- $liveHeader=One $nodes 'chat-header__contact-name'
- $title=Read-Header $liveHeader
- if(!$title){throw 'Open a chat first'}
+ $allowList=$env:QQ_WEB_CAPTION -and ($req.op -eq 'read' -or
+   ($req.op -eq 'open' -and $null -eq $req.previous) -or
+   ($req.op -eq 'page' -and $req.direction -in @('contacts','previous') -and $null -eq $req.title))
+ $liveHeader=$title=$null
+ if(!$allowList -or !(Test-ContactsOnly $nodes)){
+   $liveHeader=One $nodes 'chat-header__contact-name'
+   $title=Read-Header $liveHeader
+   if(!$title){throw 'Open a chat first'}
+ }
  if($req.op -eq 'thumbnail'){
    return Read-Thumbnail $req $win $h $nodes
  }
@@ -1743,9 +1779,12 @@ function ProcessRequest($req){
    if($null -ne $req.position -and "$h" -eq $req.session -and $title -ceq $req.previous){
      $list=Get-ListScroll $nodes $true
      Set-ListOffset $list $req.position $false
-     $nodes=Get-View $win $true
-     $liveHeader=One $nodes 'chat-header__contact-name'
-     $title=Read-Header $liveHeader
+     if($title){
+       $nodes=Get-View $win $true
+       $liveHeader=One $nodes 'chat-header__contact-name'
+       $title=Read-Header $liveHeader
+       if(!$title){throw 'QQ chat title changed'}
+     }
    }
    return Open-RecentChat $req $win $h $title $nodes $origin $ownerId
  }
@@ -1755,6 +1794,12 @@ function ProcessRequest($req){
  if($env:QQ_WEB_CAPTION -and $req.op -in @('read','page')){$unread=[Collections.Generic.List[int]]::new()}
  $rows=@(Read-Contacts $nodes $poll $unread)
  if(!$rows.Count){throw 'No contacts. Open QQ chats and enable Narrator once.'}
+ if($req.op -eq 'read' -and $null -eq $title){
+   $script:lastRead=$null
+   $rail=Get-ListScroll $nodes $true
+   return @{contactsOnly=$true;title=$null;rows=$rows;unread=$unread.ToArray();session="$h";
+            position=$rail.Current.VerticalScrollPercent;offset=$null;messages=@()}
+ }
  if($req.op -eq 'read' -and $env:QQ_WEB_CAPTION){
    # Runtime IDs are hints for skipping idle polls, never send targets.
    try {

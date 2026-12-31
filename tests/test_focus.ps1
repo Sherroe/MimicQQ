@@ -14,6 +14,7 @@ public class PictureThumbnail{
  }
 }
 public class NativeQQ{
+ public static bool UsePhysicalPixels(){return true;}
  public static bool parked=false;
  public static bool IsParked(int h){return parked;}
  public static string posted="";
@@ -301,6 +302,31 @@ if(Test-QQReplacement $editor 'send'){throw 'Unnecessary selection for an empty 
  [NativeQQ]::posted=$prefix
  $target.body='different'
  Assert-Stopped {Get-ReplyDraft $editor $target} 'Reply mismatch'
+ # A group card can include a class prefix that QQ omits from both the
+ # native quote and the mention. Only the complete final component is valid.
+ $target=@{author='Class-02-Alice';sender='Class-02-Alice';body='original'}
+ $reply=Get-ReplyDraft $editor $target
+ Write-QQDraft $editor 2 3 'response' $chat $false $reply
+ if(![NativeQQ]::posted.Equals($prefix+'response')){throw 'Short name quote overwritten'}
+ Submit-QQDraft 'window' $editor 2 3 $chat 'response' $false $reply
+ if($script:clicked -ne 3 -or [NativeQQ]::posted){throw 'Short name reply not submitted once'}
+ [NativeQQ]::posted=$prefix
+ foreach($invalid in @('Class-02-Other','Class-02-NotAlice','Class-02-alice')){
+   $other=@{author=$invalid;sender=$invalid;body='original'}
+   Assert-Stopped {Get-ReplyDraft $editor $other} 'Reply *mismatch'
+ }
+ $differentCard=@{author='Class-01-Alice';sender='Class-02-Alice';body='original'}
+ Assert-Stopped {Get-ReplyDraft $editor $differentCard} 'Reply author mismatch'
+ $at.Cached.Name='@Other'
+ [NativeQQ]::posted="Alice:`noriginal`n@Other "
+ Assert-Stopped {Get-ReplyDraft $editor $target} 'Reply author mismatch'
+ $at.Cached.Name='@Alice'
+ $quoteNodes=@($quoteNodes[0],$quoteNodes[2],$quoteNodes[3])
+ [NativeQQ]::posted="Alice:`noriginal`n"
+ Assert-Stopped {Get-ReplyDraft $editor $target} 'Reply author mismatch'
+ $plain=Get-ReplyDraft $editor @{author='Alice';sender='Alice';body='original'}
+ if($plain.mention -or !$plain.prefix.Equals([NativeQQ]::posted)){throw 'Exact reply without mention changed'}
+ if($script:clicked -ne 3){throw 'Unverified short name submitted'}
  [NativeQQ]::posted=''
 }
 'PASS: native reply menu, author, quoted text, mention, append only, one submission'
@@ -352,6 +378,53 @@ $script:header='unrelated'
 Assert-Stopped $open '*title changed*'
 if($script:opens -ne 2){throw 'Overrode user switch'}
 'PASS: direct switching, timeout, delayed selection and draft guard'
+
+& {
+ # Exercise the real dispatcher with only a recent list, no editor or header.
+ $start=$source.IndexOf('function ProcessRequest')
+ Invoke-Expression $source.Substring($start,$source.IndexOf('while($null -ne ($line=')-$start)
+ $start=$source.IndexOf('function One(')
+ Invoke-Expression $source.Substring($start,$source.IndexOf('function Title(')-$start)
+ function Get-QQWindow {return @{Current=@{NativeWindowHandle=2}}}
+ function Get-MessageRows {}
+ function Get-ListScroll {return @{Current=@{VerticalScrollPercent=25;VerticallyScrollable=$false}}}
+ function Get-RecentName($element,$unread){
+   if($null -ne $unread){$unread.Add(4)}
+   return 'target'
+ }
+ $list=@{Cached=@{ClassName='recent-contact-list'}}
+ $row.Cached.ClassName='recent-contact-item'
+ $tree=@($list,$row)
+ function Get-View {return ,$tree}
+ $script:header=$null
+ $initial=$script:opens
+ $snapshot=ProcessRequest @{op='read'}
+ if(!$snapshot.contactsOnly -or $null -ne $snapshot.title -or $snapshot.messages.Count -or
+    $snapshot.rows[0] -cne 'target' -or $snapshot.unread[0] -ne 4 -or $snapshot.position -ne 25){
+   throw 'Incomplete initial list'
+ }
+ $null=ProcessRequest @{op='page';direction='contacts';session='2';title=$null}
+ foreach($op in 'send','reply','attachment','picture','thumbnail','page'){
+   Assert-Stopped {ProcessRequest @{op=$op;session='2';direction='older'}} '*ambiguous*'
+ }
+ $first=@{op='open';previous=$null;session='2';title='target'}
+ foreach($cls in 'ExEditor-qq-msg-editor','recent-contact-item--selected','message','recent-contact-list'){
+   $tree=@($list,$row,@{Cached=@{ClassName=$cls}})
+   Assert-Stopped {ProcessRequest $first} '*ambiguous*'
+ }
+ $tree=@($list,$row,$row)
+ Assert-Stopped {ProcessRequest $first} 'QQ chat name is ambiguous'
+ $tree=@($list,$row)
+ $env:QQ_WEB_CAPTION=''
+ Assert-Stopped {ProcessRequest @{op='read'}} '*ambiguous*'
+ $env:QQ_WEB_CAPTION='mock'
+ if($script:opens -ne $initial){throw 'Clicked before choosing a chat'}
+ $result=ProcessRequest ($first + @{position=50})
+ if(!$result.opened -or $script:header -cne 'target' -or $script:opens -ne ($initial+1)){
+   throw 'First selection must invoke exactly once'
+ }
+}
+'PASS: list-only startup, unread count, first selection and fail-closed guards'
 
 $pattern=@{Current=@{VerticalViewSize=20.0}}
 if((Get-PageOffset $pattern 100 -1) -ne 83.75){throw 'Wrong previous page offset'}

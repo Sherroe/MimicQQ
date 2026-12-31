@@ -88,6 +88,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
          count=sends-1;
          return route.fulfill({json:{ok:true}});
        }
+       if(current===null)return route.fulfill({json:{...state(null),messages:[],pages:[]}});
        return route.fulfill({json:state(id??current)});
      }
      if(['/','/style.css','/app.js'].includes(url.pathname)){
@@ -464,6 +465,26 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    assert.equal(await page.inputValue('#input'),'');
    assert.deepEqual(replies,Array(2).fill({op:'reply',id:1,message:1,text:multiline}));
    assert.equal(sends,3);
+   // No QQ selection at launch. Polls and search must leave every chat unread.
+   current=null;unread=5;
+   const beforeOpen=opens;
+   await page.reload();
+   await page.waitForSelector('#thread .empty');
+   assert.equal(await page.textContent('#mode'),'已连接');
+   assert.equal(await page.locator('.row.selected,article').count(),0);
+   assert(await page.isDisabled('#input'));
+   assert(await page.isDisabled('#send'));
+   assert.equal(await badge.textContent(),'5');
+   unread=6;
+   await page.waitForFunction(()=>document.querySelector('#chats .unread')?.textContent==='6');
+   await page.click('#thread .empty button');
+   await page.fill('dialog input','Second');
+   assert.equal(opens,beforeOpen);
+   await page.click('dialog .row');
+   await ready();
+   assert.equal(current,2);
+   assert.equal(opens,beforeOpen+1);
+   assert.equal(await page.textContent('article[data-key="2"] .body'),'cached 2');
    assert.deepEqual(errors,[]);
    console.log('PASS: dialogs, copy, replies, attachments, drafts, media, cached switch, echoes and failures');
  }finally{await browser.close()}

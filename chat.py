@@ -2,23 +2,73 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
-from bridge import APP_NAME, Bridge, MAX_CHATS, Worker, window_guard
+from bridge import APP_NAME, AttachmentError, Bridge, MAX_CHATS, Worker, window_guard
 
 ROOT = Path(__file__).parent / "chat"
 CHAT_WIDTH, CHAT_HEIGHT = 1200, 800
+MAX_ATTACHMENT = 100 * 1024 * 1024
+MIXED_TYPE = "application/x-mimicqq-mixed"
+IMAGES_TYPE = "application/x-mimicqq-images"
+MAX_MANIFEST = 64 * 1024
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css")}
 
+ATTACHMENT_DRAFT_ERRORS = {
+    "Conflicting draft", "Image draft changed", "Unexpected draft component",
+    "Unknown attachment draft", "Attachment draft changed",
+}
+
+ATTACHMENT_ERRORS = {
+    "Mixed draft mismatch": "QQ 中的文字未完整匹配，未点击发送。请核对 QQ 草稿。",
+    "Draft node retired": "QQ 正在重新加载图文草稿，未点击发送。请核对 QQ 草稿。",
+    "Check QQ after attachment": "添加附件后 QQ 前台窗口或会话发生变化，已停止。请核对 QQ 草稿和聊天记录。",
+    "Attachment target changed": "提交前 QQ 会话发生变化，未点击发送。",
+    "Attachment button unavailable": "未能确认 QQ 发送按钮可用，未点击发送。请核对 QQ 草稿。",
+    "Lost focus. Check QQ draft before continuing.": "QQ 输入框在提交前失去焦点，未点击发送。请按 Ctrl+Alt+Q 核对草稿。",
+    "Attachment invoke uncertain": "已尝试点击 QQ 发送按钮，结果未确认。请先核对聊天记录，不要重复发送。",
+    "Attachment not cleared": "已点击 QQ 发送按钮，未能确认输入框清空。请先核对聊天记录，不要重复发送。",
+    "Attachment unconfirmed": "等待 QQ 加载附件超时，未点击发送。请按 Ctrl+Alt+Q 核对草稿和记录。",
+}
+
+def attachment_problem(exc):
+    reason = str(exc)
+    if reason in ATTACHMENT_DRAFT_ERRORS:
+        return "QQ 输入框内容与本次草稿未能匹配，未点击发送。请按 Ctrl+Alt+Q 查看 QQ 草稿和记录，避免重复提交。"
+    if reason == "Attachment submitted separately":
+        return "QQ 可能已单独提交附件，已停止后续操作。请先核对聊天记录，避免重复发送。"
+    problem = ATTACHMENT_ERRORS.get(reason) or OPEN_ERRORS.get(reason)
+    if problem:
+        return problem
+    # Never expose raw UIA errors, which can contain paths or user text.
+    if isinstance(exc, AttachmentError):
+        stage = {"prepare":"准备附件", "images":"核对附件", "caption":"写入或核对文字",
+                 "verify":"提交前复核", "submit":"调用发送按钮", "clear":"确认发送结果"}.get(exc.phase)
+        if stage:
+            status = "发送结果未确认" if exc.phase in ("submit","clear") else "未点击发送"
+            code = f"（诊断码 A{exc.line}）" if type(exc.line) is int else ""
+            return f"{stage}时中断{code}，{status}。请按 Ctrl+Alt+Q 核对 QQ 输入框和记录。"
+    return "附件请求中断，结果未确认。请核对 QQ 输入框和记录，避免重复发送。"
+
 OPEN_ERRORS = {
+    "Clipboard unavailable": "无法安全暂存剪贴板，未粘贴。请检查剪贴板占用或改用附件按钮。",
+    "Next image unavailable": "后续图片未能粘贴，已停止。请按 Ctrl+Alt+Q 核对 QQ 输入框里已有的图片。",
+    "Check QQ and clipboard": "剪贴板已变化或无法恢复。请检查 QQ 草稿、聊天记录和剪贴板，避免重复发送。",
+    "Paste stopped: keys": "检测到快捷键仍按下，未执行粘贴。请松开 Ctrl、Shift、Alt、Win 和 V 键后再试。",
+    "Paste stopped: clipboard": "剪贴板内容或所属窗口已变化，未执行粘贴。附件仍保留在输入框中。",
+    "Paste stopped: foreground": "粘贴前 QQ 未处于前台，未执行粘贴。请核对 QQ 窗口状态。",
+    "Paste stopped: blocked": "Windows 未接受粘贴按键，未执行粘贴。请检查 QQ 与独立窗口的运行权限。",
     "Clear draft first": "QQ 中有未完成的草稿，请按 Ctrl+Alt+Q 调回 QQ 检查。",
     "Restore QQ first": "QQ 窗口不在显示器范围内。",
     "Open target unavailable": "目标行已变化或出现重名，请核对最新会话列表。",
@@ -29,6 +79,14 @@ OPEN_ERRORS = {
     "Keep MimicQQ in foreground": "请保持 MimicQQ 在前台。",
     "MimicQQ window changed": "当前窗口与本次启动的 MimicQQ 不一致。",
     "Open timeout": "QQ 未在等待时间内显示目标会话。请按 Ctrl+Alt+Q 核对当前会话。",
+}
+
+MEDIA_ERRORS = {
+    "Media expired": "QQ 已更新这条消息，请刷新后再点图片。",
+    "Media outside message list": "图片已移出 QQ 当前消息页，请重新加载该页。",
+    "Media moved": "QQ 消息还在滚动，请等位置稳定后再点图片。",
+    "Media click failed": "无法操作 QQ 图片，请确认窗口和前台状态。",
+    "Foreground changed": "前台窗口已变化，已取消打开图片。",
 }
 
 
@@ -73,7 +131,7 @@ class Client:
                     messages=[dict(id=m.id, **m.display) for m in messages])
 
     def request(self, data):
-        priority = data.get("op") in ("open","send")
+        priority = data.get("op") in ("open","send","picture","video")
         if priority:
             self.interactive.set()
         try:
@@ -102,6 +160,21 @@ class Client:
                 if direction not in ("contacts","previous") and key!=b.current:
                     raise ValueError
                 return self.state(key,direction)
+            if action in ("picture","video"):
+                label="视频" if action=="video" else "图片"
+                try:
+                    result=b.view_media(key,data["message"],data["index"],action)
+                except ValueError:
+                    return dict(ok=False, problem=f"{label}已过期，请回到当前会话重新加载。")
+                except RuntimeError as exc:
+                    reason=str(exc)
+                    problem=MEDIA_ERRORS.get(reason) or OPEN_ERRORS.get(reason) or "查看图片时 QQ 窗口状态发生变化，请核对当前会话。"
+                    return dict(ok=False, problem=problem.replace("图片",label))
+                if not result.get("opened"):
+                    if action=="video":
+                        return dict(ok=False, problem="未确认 QQ 播放器已打开，视频可能正在下载。请检查 QQ。")
+                    return dict(ok=False, problem="未确认 QQ 图片查看器已打开，请检查 QQ。")
+                return dict(ok=True)
             if action == "open":
                 position=b.positions.get(key) if key not in b.visible else None
                 try:
@@ -140,6 +213,19 @@ class Client:
             return {"ok": True}
 
 
+def check_attachment(name, kind, size):
+    # The native Open dialog accepts wildcards, shell shortcuts and device paths.
+    if (kind not in ("image", "file") or not 0 < size <= MAX_ATTACHMENT
+            or not name or name != name.strip() or name.endswith(".")
+            or not name.isprintable() or re.search(r'[<>:"/\\|?*%]', name)
+            or re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]",
+                            name.split(".")[0].rstrip(), re.I)
+            or name.lower().endswith((".lnk", ".url", ".pif", ".scf", ".library-ms", ".search-ms"))
+            or kind == "image" and Path(name).suffix.lower() not in
+                {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"}):
+        raise ValueError
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -166,15 +252,115 @@ class Handler(BaseHTTPRequestHandler):
                                       f"<title>{self.server.client.caption}</title>".encode())
         self.reply(200, content, mime)
 
+    def read_attachment(self, size, target=None):
+        self.connection.settimeout(15)
+        while size:
+            block = self.rfile.read(min(size, 1024 * 1024))
+            if not block:
+                raise ValueError
+            if target is not None:
+                target.write(block)
+            size -= len(block)
+
+    def attachment(self, size):
+        client = self.server.client
+        def reject(problem):
+            # Windows may reset a connection closed with unread request bytes.
+            if 0 < size <= MAX_ATTACHMENT + 800 + MAX_MANIFEST:
+                self.read_attachment(size)
+            return dict(ok=False, problem=problem)
+        try:
+            # Keep text out of URLs and headers. A distinct media type also
+            # makes an older service reject mixed messages instead of sending a corrupt file.
+            mime = self.headers.get_content_type()
+            batch = mime == IMAGES_TYPE
+            manifest = int(self.headers.get("X-Manifest-Bytes", "0"))
+            prefix = int(self.headers.get("X-Text-Bytes", "0"))
+            if (not 0 <= prefix <= 800 or not 0 <= manifest <= MAX_MANIFEST
+                    or batch != bool(manifest) or not 0 < size-prefix-manifest <= MAX_ATTACHMENT
+                    or not batch and (mime == MIXED_TYPE) != bool(prefix)):
+                return reject("请检查文字长度和附件大小。")
+            text = ""
+            self.connection.settimeout(15)
+            if prefix:
+                size -= prefix
+                text = self.rfile.read(prefix).decode("utf-8")
+                if not text or len(text)>200 or not text.isprintable() or "\ufffc" in text:
+                    return reject("附件文字限单行 200 个可打印字符，未提交附件。")
+            key = int(self.headers.get("X-Chat", ""))
+            kind = self.headers.get("X-Kind")
+            source = self.headers.get("X-Source", "picker")
+            if source not in ("picker", "paste"):
+                return reject("附件来源无法识别，未提交附件。")
+            if batch:
+                size -= manifest
+                items = json.loads(self.rfile.read(manifest).decode("utf-8"))
+                if (kind != "image" or source != "paste" or not isinstance(items, list)
+                        or not 2 <= len(items) <= 20
+                        or any(not isinstance(item,list) or len(item)!=2
+                               or not isinstance(item[0],str) or type(item[1]) is not int for item in items)
+                        or sum(length for _,length in items) != size):
+                    return reject("图片列表或大小不匹配，未提交。")
+            else:
+                items = [(unquote(self.headers.get("X-Name", ""), errors="strict"),size)]
+            for name,length in items:
+                check_attachment(name, kind, length)
+        except ValueError:
+            return reject("请检查文件名、格式和大小。暂不支持快捷方式、空文件或超过 100 MB 的文件。")
+        if client.closing or key != client.bridge.current:
+            return reject("当前会话已变化，未提交附件。")
+        if not self.server.upload.acquire(blocking=False):
+            return reject("有附件正在提交，请等待处理完成。")
+        try:
+            if self.server.staged_bytes + size > 1024**3:
+                return reject("本次启动的附件暂存已达 1 GB，请在 QQ 传输完成后重启独立窗口。")
+            paths = []
+            handed_off = False
+            try:
+                # Separate directories preserve repeated names such as image.png.
+                for name,_ in items:
+                    path = Path(tempfile.mkdtemp(dir=self.server.staging.name)) / name
+                    paths.append(path)
+                    if len(str(path).encode("utf-16-le")) >= 520:
+                        return reject("文件名太长，请缩短后再试。")
+                for path,(_,length) in zip(paths,items):
+                    with path.open("xb") as target:
+                        self.read_attachment(length, target)
+                client.interactive.set()
+                try:
+                    with client.bridge.lock:
+                        if client.closing or key != client.bridge.current:
+                            return dict(ok=False, problem="当前会话已变化，未提交附件。")
+                        # QQ can read a submitted file asynchronously.
+                        handed_off = True
+                        self.server.staged_bytes += size
+                        result = client.bridge.send_attachment(key, kind, paths[0], source, text, paths[1:])
+                        return dict(ok=result.get("submitted") is True)
+                except RuntimeError as exc:
+                    return dict(ok=False, problem=attachment_problem(exc))
+                finally:
+                    client.interactive.clear()
+            finally:
+                if not handed_off:
+                    for path in paths:
+                        path.unlink(missing_ok=True)
+                        path.parent.rmdir()
+        finally:
+            self.server.upload.release()
+
     def do_POST(self):
-        if (self.path not in ("/api", "/window") or self.headers.get("Host") != self.server.host
+        upload = self.path == "/attachment"
+        if (self.path not in ("/api", "/window", "/attachment") or self.headers.get("Host") != self.server.host
                 or self.headers.get("Origin") != "http://" + self.server.host
-                or self.headers.get_content_type() != "application/json"
+                or self.headers.get_content_type() not in (("application/octet-stream", MIXED_TYPE, IMAGES_TYPE) if upload else ("application/json",))
                 or not secrets.compare_digest(self.headers.get("Authorization", "").encode(),
                                               ("Bearer " + self.server.token).encode())):
             return self.reply(403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
+            if upload:
+                result = self.attachment(size)
+                return self.reply(200, json.dumps(result).encode())
             if not 0 < size <= 4096:
                 raise ValueError
             data = json.loads(self.rfile.read(size))
@@ -208,6 +394,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class WindowServer(ThreadingHTTPServer):
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "staging"):
+            self.staging.cleanup()
+
     def serve_window(self):
         self.timeout = 0.15
         self.deadline = time.monotonic() + 45
@@ -221,6 +412,9 @@ class WindowServer(ThreadingHTTPServer):
 def server(client):
     http = WindowServer(("127.0.0.1", 0), Handler)
     http.lock = threading.Lock()
+    http.upload = threading.Lock()
+    http.staged_bytes = 0
+    http.staging = tempfile.TemporaryDirectory(prefix="MimicQQ-", ignore_cleanup_errors=True)
     http.windows = 0
     http.host = f"127.0.0.1:{http.server_port}"
     http.token = secrets.token_urlsafe(32)

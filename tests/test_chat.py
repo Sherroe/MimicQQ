@@ -5,11 +5,12 @@ import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import quote
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bridge import Bridge, uid
-from chat import Client, launch, main, server
+from bridge import AttachmentError, Bridge, uid
+from chat import Client, MAX_ATTACHMENT, check_attachment, launch, main, server
 
 
 class Fake:
@@ -109,6 +110,82 @@ class Tests(unittest.TestCase):
         refreshed = self.client.request(dict(op="state"))["messages"][0]
         self.assertEqual(refreshed, dict(first, mine=False))
 
+    def test_picture_targets_and_stale_requests(self):
+        def picture(row, *ids):
+            return dict(self.fake.row(""),raw="[图片]"*len(ids),rowId=row,
+                        pictures=list(ids),parts=list(range(len(ids))))
+        self.fake.messages=[picture("a","11"),picture("b","22"),picture("c","33","44")]
+        rows=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(rows[-1]["parts"],[0,1])
+        self.assertNotIn("pictures",rows[-1])
+        for message in rows:
+            self.assertNotIn("rowId",message)
+        self.fake.messages=self.fake.messages[1:]+[picture("d","55")]
+        new=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(new[:3],rows)
+        self.assertEqual(len(new),4)
+        action=dict(op="picture",id=uid("A"),message=rows[2]["id"],index=1)
+        with patch.object(self.bridge,"worker",return_value=dict(opened=True)) as worker:
+            for override in (dict(id=uid("B")),dict(index=-1),dict(index=2),
+                             dict(index=True),dict(message=-1),dict(message="c")):
+                self.assertFalse(self.client.request(action|override)["ok"])
+            worker.assert_not_called()
+            self.assertTrue(self.client.request(action)["ok"])
+            worker.assert_called_once_with(op="picture",title="A",session="1",rowId="c",
+                                           mediaId="44",index=1,parts=[0,1],mine=False)
+            worker.return_value=dict(opened=False)
+            self.assertFalse(self.client.request(action)["ok"])
+            self.assertEqual(worker.call_count,2)
+        self.assertFalse(self.client.interactive.is_set())
+        self.fake.messages.append(self.fake.row("anchor"))
+        first=self.client.request(dict(op="state"))["messages"]
+        self.fake.messages[0]=picture("new","66")
+        self.fake.messages[1]=picture("new2","77","88")
+        self.fake.messages[2]=picture("new3","99")
+        rebuilt=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(len(first),len(rebuilt))
+        self.assertEqual(first[-1],rebuilt[-1])
+        self.assertNotEqual(first[-2]["id"],rebuilt[-2]["id"])
+        self.assertFalse(self.client.request(action)["ok"])
+
+    def test_reopen_same_picture_after_label_change(self):
+        row=dict(self.fake.row("",sender="member"),raw="member [图片]",
+                 rowId="r",pictures=["pic"],parts=[0])
+        self.fake.messages=[row]
+        records=self.client.request(dict(op="state"))["messages"]
+        action=dict(op="picture",id=uid("A"),message=records[0]["id"],index=0)
+        with patch.object(self.bridge,"worker",return_value=dict(opened=True)) as worker:
+            self.assertTrue(self.client.request(action)["ok"])
+            before=worker.call_args
+        row.update(raw="alias [图片]",sender="alias")
+        updated=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(updated,[dict(records[0],sender="alias")])
+        with patch.object(self.bridge,"worker",return_value=dict(opened=True)) as worker:
+            self.assertTrue(self.client.request(action)["ok"])
+            self.assertEqual(worker.call_args,before)
+
+    def test_video_placeholder_and_open(self):
+        row=dict(self.fake.row(""),raw="[视频]",rowId="row",videos=["v1"],parts=[{"video":0}])
+        self.fake.messages=[row]
+        first=self.client.request(dict(op="state"))["messages"][0]
+        self.assertEqual(first["parts"],[{"video":0}])
+        self.assertNotIn("videos",first)
+        self.assertEqual(self.client.request(dict(op="state"))["messages"],[first])
+        row.update(sender="Video author")
+        updated=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(updated,[dict(first,sender="Video author")])
+        action=dict(op="video",id=uid("A"),message=first["id"],index=0)
+        with patch.object(self.bridge,"worker",return_value={"opened":True}) as worker:
+            for bad in [dict(op="picture"),dict(index=1),dict(id=uid("B"))]:
+                self.assertFalse(self.client.request(action|bad)["ok"])
+            worker.assert_not_called()
+            self.assertTrue(self.client.request(action)["ok"])
+            worker.assert_called_once_with(op="video",title="A",session="1",rowId="row",
+                mediaId="v1",index=0,parts=[{"video":0}],mine=False)
+            worker.return_value={"opened":False}
+            self.assertIn("播放器",self.client.request(action)["problem"])
+            self.assertEqual(worker.call_count,2)
+
     def test_minimized_before_action(self):
         self.client.request(dict(op="state"))
         with patch.object(self.bridge, "worker", side_effect=RuntimeError("QQ still minimized")) as worker:
@@ -197,6 +274,97 @@ class Tests(unittest.TestCase):
             second.close()
             thread.join(3)
             self.assertFalse(thread.is_alive())
+
+    def test_attachment_upload(self):
+        self.client.request(dict(op="state"))
+        data = b"\x00\xffsample" * 1500
+        with server(self.client) as http, patch.object(self.bridge, "worker") as worker:
+            threading.Thread(target=http.serve_forever, daemon=True).start()
+            def upload(name, kind="file", body=b"x", **override):
+                headers = {"Origin":"http://"+http.host, "Authorization":"Bearer "+http.token,
+                           "Content-Type":"application/octet-stream", "X-Kind":kind,
+                           "X-Chat":str(uid("A")), "X-Name":quote(name)}
+                conn = HTTPConnection(http.host, timeout=3)
+                try:
+                    conn.request("POST", "/attachment", body, headers | override)
+                    reply = conn.getresponse()
+                    return reply.status, json.load(reply) if reply.status == 200 else None
+                finally:
+                    conn.close()
+            try:
+                self.assertEqual(upload("a.txt", body=b"", Authorization="wrong")[0],403)
+                self.assertEqual(upload("a.txt", body=b"", Origin="http://other.invalid")[0],403)
+                for name in ("../a", "..\\a", "C:foo", "A.txt:stream", "CON.txt", "a.lnk", "a.", "a?b"):
+                    self.assertFalse(upload(name)[1]["ok"])
+                self.assertFalse(upload("a.txt","image")[1]["ok"])
+                self.assertFalse(upload("a.txt",**{"X-Source":"unknown"})[1]["ok"])
+                self.assertFalse(upload("a.txt",**{"X-Chat":str(uid("B"))})[1]["ok"])
+                def mixed(caption, length=None):
+                    return upload("image.png","image",caption+data,**{
+                        "Content-Type":"application/x-mimicqq-mixed","X-Source":"paste",
+                        "X-Text-Bytes":str(len(caption) if length is None else length)})
+                for invalid in (b"",b"a\nb",b"x"*201,b"\xff",b"\x00","\ufffc".encode()):
+                    self.assertFalse(mixed(invalid)[1]["ok"])
+                self.assertFalse(mixed(b"x",801)[1]["ok"])
+                self.assertFalse(upload("file.txt",**{"X-Text-Bytes":"1"})[1]["ok"])
+                def batch(items, body=b"123", caption=""):
+                    manifest=json.dumps(items,ensure_ascii=False).encode()
+                    return upload("","image",caption.encode()+manifest+body,**{
+                        "Content-Type":"application/x-mimicqq-images","X-Source":"paste",
+                        "X-Text-Bytes":str(len(caption.encode())),"X-Manifest-Bytes":str(len(manifest))})
+                for invalid in ([], [["one.png",3]], [["x.png",1],["../y.png",2]],
+                                [["x.png",1],["z.pdf",2]], [["x.png",1],["y.png",3]],
+                                [["x.png",True],["y.png",2]], [["x.png",0],["y.png",3]]):
+                    self.assertFalse(batch(invalid)[1]["ok"])
+                self.assertFalse(batch([["test.png",1]]*21,b"x"*21)[1]["ok"])
+                for length in (0, MAX_ATTACHMENT+1):
+                    with self.assertRaises(ValueError):
+                        check_attachment("test.pdf", "file", length)
+                worker.assert_not_called()
+                worker.return_value={"submitted":True}
+                for kind,name,source in (("image","截图 1.png","paste"), ("file","资料.pdf","paste"),
+                                         ("image","photo.png","picker")):
+                    self.assertTrue(upload(name,kind,data,**{"X-Source":source})[1]["ok"])
+                    path=Path(worker.call_args.kwargs["path"])
+                    self.assertTrue(path.is_relative_to(http.staging.name))
+                    self.assertEqual(path.name,name)
+                    self.assertEqual(path.read_bytes(),data)
+                    worker.assert_called_with(op="attachment", session="1", title="A", path=str(path), kind=kind, source=source, text="")
+                caption=" 图文 🙂 + 100% "
+                for note in ("",caption):
+                    self.assertTrue(batch([["截图.png",1],["截图.png",2]],caption=note)[1]["ok"])
+                    args=worker.call_args.kwargs
+                    files=[Path(args["path"]),Path(args["additional"][0])]
+                    self.assertEqual([p.name for p in files],["截图.png"]*2)
+                    self.assertEqual([p.read_bytes() for p in files],[b"1",b"23"])
+                    self.assertEqual(args["text"],note)
+                    self.assertEqual(args["source"],"paste")
+                self.assertTrue(mixed(caption.encode())[1]["ok"])
+                path=Path(worker.call_args.kwargs["path"])
+                self.assertEqual(path.read_bytes(),data)
+                worker.assert_called_with(op="attachment",session="1",title="A",kind="image",
+                                          path=str(path),source="paste",text=caption)
+                worker.side_effect=RuntimeError("Unexpected draft component")
+                blocked = upload("photo.png","image",**{"X-Source":"paste"})[1]
+                self.assertFalse(blocked["ok"])
+                self.assertIn("未点击发送",blocked["problem"])
+                worker.side_effect=RuntimeError("Attachment unconfirmed")
+                self.assertIn("未点击发送",upload("a.txt")[1]["problem"])
+                for phase,expected in (("caption","未点击发送"),("submit","结果未确认")):
+                    worker.side_effect=AttachmentError("sensitive data", phase, 123)
+                    result=batch([["1.png",1],["2.png",2]],caption=caption)[1]
+                    self.assertFalse(result["ok"])
+                    self.assertIn(expected,result["problem"])
+                    self.assertIn("A123",result["problem"])
+                    self.assertNotIn("sensitive",result["problem"])
+                worker.side_effect=RuntimeError("Attachment not cleared")
+                self.assertIn("已点击",upload("a.txt")[1]["problem"])
+                self.assertEqual(worker.call_count,11)
+                self.assertFalse(self.client.interactive.is_set())
+                self.assertNotIn("path",str(self.client.snapshot(uid("A"))))
+            finally:
+                http.shutdown()
+        self.assertFalse(path.exists())
 
     def test_http(self):
         with server(self.client) as http:

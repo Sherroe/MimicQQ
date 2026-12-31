@@ -42,12 +42,16 @@ header{padding:0 17px;gap:5px}
 #thread{display:flex;flex-direction:column;gap:24px;padding:20px 0 32px;min-height:100%}
 .message{font-size:16px;line-height:1.8;overflow-wrap:anywhere}
 .message .body{white-space:pre-wrap}
+:is(.picture,.video){display:inline;padding:0 3px;border-radius:5px;color:#1769ad;text-underline-offset:3px}
+.dark :is(.picture,.video){color:#8dc7ff}
+:is(.picture,.video):is(:hover,:focus-visible){text-decoration:underline}
 .stamp{text-align:center;color:var(--gray);font-size:12px;margin-bottom:-10px}
 .page{display:block;margin:4px auto;padding:6px 14px;font-size:13px;color:var(--gray);border-radius:14px}
 [aria-busy=true] .page{opacity:.55;cursor:progress}
-.message .badge{font-size:12px;white-space:pre-wrap}
-.message .sender{font-size:14px;font-weight:600;margin-bottom:3px}
-.mine .badge,.mine .sender{text-align:right}
+.message .author{display:flex;align-items:baseline;gap:6px;margin-bottom:3px}
+.author>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.message .sender{font-size:14px;font-weight:600}
+.mine .author{justify-content:flex-end}
 .delivery{text-align:right;margin-top:4px}
 .mine:has(.delivery) .copy{display:none}
 .mine{align-self:flex-end;max-width:76%}
@@ -58,16 +62,26 @@ header{padding:0 17px;gap:5px}
 .mine:hover .copy,.mine:focus-within .copy{visibility:visible}
 footer{position:relative;flex:none}
 #composer{background:var(--bg);border:1px solid var(--line);border-radius:28px;box-shadow:var(--shadow);padding:13px 11px 10px}
+#attachment{display:flex;flex-wrap:wrap;gap:6px;max-height:min(132px,25vh);overflow-y:auto;scrollbar-width:thin;margin:0 4px 9px}
+.attachmentItem{display:flex;align-items:center;gap:8px;padding:5px 6px 5px 12px;max-width:100%;min-width:0;border-radius:15px;background:var(--bubble)}
+.attachmentName{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#attachment small,#attachment svg{flex:none}
+.removeAttachment{padding:5px}
+.removeAttachment svg{width:16px;height:16px}
 textarea{display:block;width:100%;border:0;outline:0;padding:1px 9px 0;background:none;resize:none;line-height:25px;font-size:16px;max-height:126px}
 textarea::placeholder{color:var(--gray)}
 .bar{margin-top:10px;gap:4px}
 .bar button,#bottom{border-radius:50%;padding:7px}
 #plus,#bottom{border:1px solid var(--line)}
 #count{margin-right:8px}
-#send,#send:hover:not(:disabled),#toast{background:var(--text);color:var(--bg)}
+#send,#send:hover:not(:disabled){background:var(--text);color:var(--bg)}
 #send:disabled{opacity:.28}
 #send svg{stroke-width:2.4}
-#hint,#notice{text-align:center;font-size:12px;color:var(--gray);padding:10px 0}
+#feedback{display:flex;align-items:center;justify-content:center;min-height:34px;padding:4px 8px;gap:6px;font-size:13px;color:#a23e12;overflow-wrap:anywhere}
+.dark #feedback{color:#ffb48e}
+#dismissFeedback{padding:5px}
+#dismissFeedback svg{width:16px;height:16px}
+#notice{text-align:center;font-size:12px;color:var(--gray);padding:10px 0}
 #notice:empty{display:none}
 #notice .open{display:inline-flex;background:var(--bubble);color:var(--text);padding:7px 15px;font-size:14px;border-radius:20px}
 #bottom{position:absolute;top:-50px;left:calc(50% - 18px);background:var(--bg);box-shadow:var(--shadow);transform:rotate(180deg)}
@@ -86,7 +100,6 @@ dialog::backdrop,#shade{background:#0005}
 #content p{margin:10px;color:var(--gray);line-height:1.8;white-space:pre-wrap}
 #content input{width:100%;border:1px solid var(--line);border-radius:14px;padding:12px;background:var(--rail);outline:none}
 .results{max-height:48vh;margin-top:10px}
-#toast{position:fixed;top:62px;left:50%;transform:translateX(-50%);border-radius:20px;padding:9px 18px;z-index:7;max-width:90vw;width:max-content}
 @media(max-width:760px){
 aside{position:fixed;inset:0 auto 0 0;z-index:4;width:min(300px,85vw)}
 #shade{position:fixed;inset:0;z-index:3}

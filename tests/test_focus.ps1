@@ -21,9 +21,20 @@ public class NativeQQ{
  public static bool allow=false,interrupt=false;
  public static int Front(){return active;}
  public static int Owner(int x){return 9;}
+ public static int Renderer(int h){return 3;}
+ public static bool isVideo=false; public static int gestures=0,placements=0;
+ public static bool MediaClick(int main,int renderer,int origin,int x,int y,bool video){
+   if(main!=2 || renderer!=3 || origin!=1 || x!=2500 || y!=1250)throw new System.Exception("bad target");
+   gestures++; isVideo=video; return true;
+ }
+ public static bool PlaceViewer(int viewer,int main,int origin,int pid,int kit){
+   if(viewer!=5 || main!=2 || origin!=1 || pid!=8 || kit!=9)throw new System.Exception("wrong window");
+   placements++; return true;
+ }
  public static int minimizedChecks=0;
  public static bool IsIconic(int x){if(minimizedChecks<=0)return false;minimizedChecks--;return true;}
- public static bool IsWindowVisible(int x){return true;}
+ public static bool closeEarly=false;
+ public static bool IsWindowVisible(int x){return !(x==5 && closeEarly && placements>0);}
  public static bool SetForegroundWindow(int x){calls++;if(interrupt)active=4;else if(allow)active=x;return allow;}
 }
 "@
@@ -180,5 +191,342 @@ if((Get-PageOffset $pattern 10 1) -ne 26.25){throw 'Wrong next page offset'}
 $pattern.Current.VerticalViewSize=100
 if((Get-PageOffset $pattern 0 1) -ne 0){throw 'Non-scrollable viewport'}
 'PASS: scroll percentages in both directions'
+
+$script:header='current'
+$script:img=@{Current=@{BoundingRectangle=@{Left=2400;Top=1200;Width=200;Height=100}}}
+$script:area=@{Current=@{BoundingRectangle=@{Left=2300;Top=1100;Right=3000;Bottom=4000}}}
+function Read-Contacts {return 'current'}
+function Get-View {return 'fresh'}
+function Find-Media {return $script:img}
+function Get-MediaViewport {return $script:area}
+function Get-ViewerWindows {
+ if($script:moving){$script:img.Current.BoundingRectangle.Left+=10}
+ if([NativeQQ]::gestures){return 5}
+}
+$pictureReq=@{session='2';title='current';op='picture';mediaId='image-a'}
+$picture={Open-Media $pictureReq @{Current=@{ProcessId=8}} 2 'current' @() 1 9}
+$script:moving=$true
+Assert-Stopped $picture '*Media moved*'
+if([NativeQQ]::gestures){throw 'Clicked a moving target'}
+$script:moving=$false
+$script:img.Current.BoundingRectangle.Left=2400
+$result=& $picture
+if(!$result.opened -or [NativeQQ]::gestures -ne 1 -or [NativeQQ]::placements -ne 2){throw 'Viewer handling'}
+if([NativeQQ]::isVideo){throw 'Wrong media gesture'}
+'PASS: stable image gesture and viewer-only placement'
+
+# A confirmed viewer closing before its resize check is still a successful open.
+[NativeQQ]::gestures=0
+[NativeQQ]::placements=0
+[NativeQQ]::closeEarly=$true
+$result=& $picture
+if(!$result.opened -or [NativeQQ]::gestures -ne 1 -or [NativeQQ]::placements -ne 1){throw 'Early close'}
+$script:lastMedia.age=@{ElapsedMilliseconds=300}
+$script:delays=@()
+function Start-Sleep($Milliseconds){$script:delays+=$Milliseconds}
+Wait-RepeatMedia @{session='2';op='picture';mediaId='image-b'}
+Wait-RepeatMedia @{session='3';op='picture';mediaId='image-a'}
+Wait-RepeatMedia $pictureReq
+$script:lastMedia.age.ElapsedMilliseconds=2500
+Wait-RepeatMedia $pictureReq
+if(($script:delays -join ',') -ne '1400' -or [NativeQQ]::gestures -ne 1){throw 'Repeat interval'}
+'PASS: quick close, same-picture delay only, no automatic second gesture'
+[NativeQQ]::gestures=0
+[NativeQQ]::placements=0
+[NativeQQ]::closeEarly=$false
+$videoReq=@{session='2';title='current';op='video';mediaId='video-a'}
+$result=Open-Media $videoReq @{Current=@{ProcessId=8}} 2 'current' @() 1 9
+if(!$result.opened -or [NativeQQ]::gestures -ne 1 -or ![NativeQQ]::isVideo){throw 'Wrong video gesture'}
+'PASS: simulated video click once and viewer recognition'
+
+# Simulated attachment submission. All UIA / native calls are stubbed.
+$env:QQ_WEB_CAPTION='test'
+$script:clicked=0
+$script:picks=0
+$script:header='current'
+$script:editor=[pscustomobject]@{Current=@{HasKeyboardFocus=$true;ClassName='is-empty'}}
+$script:part=[pscustomobject]@{Cached=@{ControlType=[Windows.Automation.ControlType]::Image;Name='';ClassName='image'}}
+$script:part | Add-Member ScriptMethod GetRuntimeId {return @(1,4)}
+$script:accept=[pscustomobject]@{Current=@{IsEnabled=$true}}
+$script:accept | Add-Member ScriptMethod GetCurrentPattern {return $this}
+$script:accept | Add-Member ScriptMethod Invoke {
+ $script:clicked++
+ $script:editor.Current.ClassName='is-empty'
+}
+function Select-QQAttachment {
+ $script:picks++
+ if(!$script:immediate){$script:editor.Current.ClassName='draft'}
+ if($script:lost){[NativeQQ]::active=4}
+}
+function Get-AttachmentTail {if($script:immediate -and $script:picks){return $script:part}}
+function Read-MessageRow {return @{mine=$true;text=(('['+[string][char]0x6587+[char]0x4ef6+'] ')+[IO.Path]::GetFileName($script:sample))}}
+function Get-Nodes {return $script:part}
+function One {return $script:accept}
+function Title {return $script:header}
+function Draft {return $script:extra}
+$script:sample=(Resolve-Path (Join-Path $base 'test_focus.ps1')).Path
+$attachment=@{session='2';title='current';op='attachment';path=$script:sample;kind='image';source='picker'}
+$submitAttachment={Send-QQAttachment 'window' $attachment 2 3 $script:editor}
+[NativeQQ]::active=2
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:picks -ne 1){throw 'Image not submitted once'}
+$script:extra='unexpected text'
+Assert-Stopped $submitAttachment '*draft*'
+$script:extra=''
+$script:lost=$true
+Assert-Stopped $submitAttachment '*Check QQ*'
+$script:lost=$false
+[NativeQQ]::active=2
+$attachment.kind='file'
+Assert-Stopped $submitAttachment '*draft*'
+$script:immediate=$true
+$script:editor.Current.ClassName='is-empty'
+$script:picks=0
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:picks -ne 1){throw 'Duplicate file submit'}
+'PASS: attachment draft, conflicting text, focus, wrong type and immediate file submission'
+
+# A pasted draft must never fall back to the file dialog.
+$script:immediate=$false
+$script:clicked=$script:picks=$script:pasteCalls=$script:restores=0
+function Confirm-AttachmentTarget {}
+function New-AttachmentPaste($req){
+ if($script:busyClipboard){throw 'Clipboard unavailable'}
+ $stub=[pscustomobject]@{Unchanged=(!$script:changed)}
+ $stub | Add-Member ScriptMethod Paste {
+   param($handle)
+   if($handle -ne 2){throw 'Wrong paste target'}
+   $script:pasteCalls++
+   if($script:interrupted){return $script:interrupted}
+   $script:editor.Current.ClassName='draft'
+   return 'sent'
+ }
+ $stub | Add-Member ScriptMethod Dispose {$script:restores++}
+ return $stub
+}
+$attachment.source='paste'
+$attachment.kind='image'
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:restores -ne 1){throw 'Image paste'}
+$attachment.kind='file'
+$script:part.Cached.ClassName='file-element'
+$script:part.Cached.Name=[IO.Path]::GetFileName($script:sample)
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 2 -or $script:restores -ne 2){throw 'File paste'}
+$script:changed=$true
+Assert-Stopped $submitAttachment '*clipboard*'
+$script:changed=$false
+foreach($script:interrupted in @('keys','clipboard','foreground','blocked')){
+ Assert-Stopped $submitAttachment "Paste stopped: $script:interrupted"
+}
+$script:busyClipboard=$true
+Assert-Stopped $submitAttachment '*Clipboard unavailable*'
+if($script:picks -or $script:clicked -ne 2 -or $script:pasteCalls -ne 7 -or $script:restores -ne 7){
+ throw 'Paste retried, fell back to picker, or missed cleanup'
+}
+'PASS: direct paste, single submission, clipboard interruption and cleanup without picker'
+
+# Real QQNT paste shape: one inline group, a zero-width caret and a trailing break.
+function New-DraftNode($number,$parent,$type,$cls,$name){
+ $node=[pscustomobject]@{Number=$number;Parent=$parent;Cached=@{ClassName=$cls;ControlType=$type;Name=$name}}
+ $node | Add-Member ScriptMethod GetRuntimeId {return @(42,$this.Number)}
+ return $node
+}
+function Get-DraftParentId($node){return "42,$($node.Parent)"}
+$group=[Windows.Automation.ControlType]::Group
+$label=[Windows.Automation.ControlType]::Text
+$script:editor | Add-Member ScriptMethod GetRuntimeId {return @(42,0)}
+$script:shape=[Collections.ObjectModel.Collection[object]]::new()
+$script:shape.Add((New-DraftNode 1 0 $group '' ''))
+$script:shape.Add((New-DraftNode 2 1 $group 'editor-el--inline-block' ''))
+$script:shape.Add((New-DraftNode 3 1 $label '' ([string][char]0x200b)))
+$script:shape.Add((New-DraftNode 4 1 $label 'ProseMirror-trailingBreak' "`n"))
+$script:marker=([string][char]0xfffc)+"`n"+[char]0x200b
+function Draft($e){if($e.Current.ClassName -eq 'is-empty'){return ''};return $script:marker}
+function Get-Nodes($parent){
+ if($parent -eq 'window'){
+   if($script:replaceBlock){$script:shape[1].Number++}
+   return 'snapshot'
+ }
+ return ,$script:shape
+}
+$script:busyClipboard=$false
+$script:interrupted=$null
+$script:clicked=$script:picks=$script:pasteCalls=$script:restores=0
+$attachment.kind='image'
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:pasteCalls -ne 1 -or
+   $script:picks -or $script:restores -ne 1){throw 'Inline image did not submit exactly once'}
+$script:replaceBlock=$true
+Assert-Stopped $submitAttachment '*Attachment draft changed*'
+$script:replaceBlock=$false
+$attachment.kind='file'
+Assert-Stopped $submitAttachment '*draft*'
+$attachment.kind='image'
+$script:shape[2].Parent=0
+Assert-Stopped $submitAttachment '*draft*'
+$script:shape[2].Parent=1
+$script:shape[2].Cached.Name='text'
+Assert-Stopped $submitAttachment '*draft*'
+$script:shape[2].Cached.Name=[string][char]0x200b
+$script:marker+='extra'
+Assert-Stopped $submitAttachment '*draft*'
+$script:marker=([string][char]0xfffc)+"`n"+[char]0x200b
+$script:shape.Add((New-DraftNode 5 1 $group 'editor-el--inline-block' ''))
+Assert-Stopped $submitAttachment '*draft*'
+if($script:clicked -ne 1 -or $script:picks){throw 'Unexpected inline submission'}
+'PASS: inline image and guards for changed ID, wrong kind, nesting, extra text or multiple objects'
+
+# Add text after an inline image. The single Send must follow both writes.
+$script:shape.RemoveAt(4)
+$script:clicked=$script:picks=$script:pasteCalls=$script:restores=0
+$attachment.text=' '+[char]0x56fe+[char]0x6587+[char]::ConvertFromUtf32(0x1F642)+' 100% '
+$script:accept | Add-Member -Force ScriptMethod Invoke {
+ if(![string]::Equals([NativeQQ]::posted,$script:attachment.text,[StringComparison]::Ordinal)){throw 'Premature submit'}
+ $script:clicked++
+ $script:editor.Current.ClassName='is-empty'
+}
+function Draft($e){
+ if($e.Current.ClassName -eq 'is-empty'){return ''}
+ return $script:marker+[NativeQQ]::posted
+}
+function Get-Nodes($parent){
+ if($parent -eq 'window'){
+   if($script:swapAfterWrite){$script:shape[1].Number++}
+   if($script:extraAfterWrite){[NativeQQ]::posted+='X'}
+   return 'snapshot'
+ }
+ $script:shape[2].Cached.Name=([string][char]0x200b)+[NativeQQ]::posted
+ return ,$script:shape
+}
+[NativeQQ]::posted=''
+[NativeQQ]::loseAfter=-1
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:pasteCalls -ne 1 -or
+   $script:picks -or $script:restores -ne 1){throw 'Expected a single mixed submission'}
+$attachment.source='picker'
+[NativeQQ]::posted=''
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 2 -or $script:picks -ne 1){throw 'Picker mixed submission'}
+[NativeQQ]::posted=''
+$script:swapAfterWrite=$true
+Assert-Stopped $submitAttachment '*Attachment draft changed*'
+$script:swapAfterWrite=$false
+[NativeQQ]::posted=''
+$script:extraAfterWrite=$true
+Assert-Stopped $submitAttachment '*Mixed draft mismatch*'
+$script:extraAfterWrite=$false
+[NativeQQ]::posted=''
+[NativeQQ]::loseAfter=2
+Assert-Stopped $submitAttachment '*Lost focus*'
+[NativeQQ]::active=2
+[NativeQQ]::loseAfter=-1
+[NativeQQ]::posted=''
+$script:immediate=$true
+$script:picks=0
+$script:editor.Current.ClassName='is-empty'
+$attachment.kind='file'
+Assert-Stopped $submitAttachment '*Attachment submitted separately*'
+if($script:clicked -ne 2 -or [NativeQQ]::posted){throw 'Mixed message sent partially or retried'}
+'PASS: image with caption, one invocation, changed media or text, lost focus and no split retry'
+
+# Each successful paste appends one more block to the same group. The last
+# two children remain the zero-width caret and the editor's trailing break.
+$script:immediate=$false
+$script:part2=(Resolve-Path (Join-Path $base 'test_chat.py')).Path
+$script:part3=(Resolve-Path (Join-Path $base 'test_bridge.py')).Path
+$attachment.kind='image'
+$attachment.source='paste'
+$attachment.additional=@($script:part2,$script:part3)
+$script:note=$attachment.text
+function Reset-ImageBatch {
+ $script:clicked=$script:pasteCalls=$script:restores=0
+ $script:swapOrder=$script:interrupted=$false
+ $script:loaded=@()
+ [NativeQQ]::posted=''
+ $script:editor.Current.ClassName='is-empty'
+ while($script:shape.Count -gt 4){$script:shape.RemoveAt(2)}
+ $script:shape[1].Number=2
+}
+function New-AttachmentPaste($req){
+ $stub=[pscustomobject]@{Unchanged=$true}
+ $stub | Add-Member ScriptMethod NextImage {
+   param($path)
+   $script:loaded+=$path
+   if($script:interrupted){$this.Unchanged=$false}
+ }
+ $stub | Add-Member ScriptMethod Paste {
+   if(!$this.Unchanged){return 'clipboard'}
+   $script:pasteCalls++
+   $script:editor.Current.ClassName='draft'
+   if($script:pasteCalls -gt 1){
+     $script:shape.Insert($script:pasteCalls,(New-DraftNode (10+$script:pasteCalls) 1 $group 'editor-el--inline-block' ''))
+     if($script:swapOrder){$script:shape[1].Number=70}
+   }
+   return 'sent'
+ }
+ $stub | Add-Member ScriptMethod Dispose {$script:restores++}
+ return $stub
+}
+function Draft($e){
+ if($e.Current.ClassName -eq 'is-empty'){return ''}
+ $count=$script:shape.Count-3
+ return ((([string][char]0xfffc)+"`n")*$count)+[char]0x200b+[NativeQQ]::posted
+}
+function Get-Nodes($parent){
+ if($parent -eq 'window'){return 'snapshot'}
+ $script:shape[$script:shape.Count-2].Cached.Name=([string][char]0x200b)+[NativeQQ]::posted
+ return ,$script:shape
+}
+foreach($caption in @('',$script:note)){
+ Reset-ImageBatch
+ $attachment.text=$caption
+ $result=& $submitAttachment
+ if(!$result.submitted -or $script:clicked -ne 1 -or $script:pasteCalls -ne 3 -or
+    $script:restores -ne 1 -or ($script:loaded -join '|') -cne ($attachment.additional -join '|')){
+   throw 'Wrong image order, incomplete batch or multiple submissions'
+ }
+}
+Reset-ImageBatch
+$script:swapOrder=$true
+Assert-Stopped $submitAttachment '*Attachment draft changed*'
+if($script:clicked -or $script:pasteCalls -ne 2 -or $script:restores -ne 1){throw 'Replaced image accepted'}
+Reset-ImageBatch
+$script:interrupted=$true
+Assert-Stopped $submitAttachment '*Next image unavailable*'
+if($script:clicked -or $script:pasteCalls -ne 1 -or $script:restores -ne 1){throw 'Partial batch sent'}
+'PASS: three ordered images with/without caption, single submit, replaced prefix and interrupted clipboard'
+
+# Real two-image caption layout: typing removes both the caret and trailing
+# break and replaces them with a text node. UIA can retire a node during this read.
+$attachment.additional=@($script:part2)
+$attachment.text=$script:note
+function Draft($e){
+ if($e.Current.ClassName -eq 'is-empty'){return ''}
+ $count=$script:shape.Count-3
+ $objects=(([string][char]0xfffc)+"`n")*$count
+ if(![NativeQQ]::posted){return $objects+[char]0x200b}
+ return $objects+[NativeQQ]::posted
+}
+function Get-Nodes($parent){
+ if($parent -eq 'window'){return 'snapshot'}
+ if(![NativeQQ]::posted){return ,$script:shape}
+ if($script:staleReads -gt 0){
+   $script:staleReads--
+   throw [Windows.Automation.ElementNotAvailableException]::new()
+ }
+ $tree=[Collections.ObjectModel.Collection[object]]::new()
+ foreach($node in $script:shape){
+   if($node.Cached.ControlType -eq $group){$tree.Add($node)}
+ }
+ $tree.Add((New-DraftNode 42 1 $label '' ([NativeQQ]::posted)))
+ return ,$tree
+}
+Reset-ImageBatch
+$script:staleReads=1
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:pasteCalls -ne 2 -or
+   $script:restores -ne 1 -or [NativeQQ]::posted -cne $attachment.text){throw 'Caption redraw failed'}
+'PASS: two images and text after UIA replaces the caret, no second paste or submit'
 
 

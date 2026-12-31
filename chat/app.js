@@ -1,6 +1,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const paths = {
+ image:'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z M3 17l5-5 4 4 4-5 5 5 M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0',
+ file:'M21 11 12 20a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8L15 6',
  panel:'M5 3.5h14A2 2 0 0 1 21 5.5v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2 M9 4v16',
  search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0 M16 16l5 5',
  people:'M15 20v-1a6 5 0 0 0-12 0v1 M12.5 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0 M16 4a3.6 3.6 0 0 1 0 7 M17 14q5 1 4 6',
@@ -78,17 +80,28 @@ const types=['全部会话','群聊','联系人','未分类'];
 const drafts=new Map(), cache=new Map(), meta=new Map();
 const outbox=[];
 let pages=[],paging='',chats=[],selected=null,current=null,busy=false,
-    problem='',filter=0,polling=false,signature='',railKey='',toastTimer;
+    problem='',filter=0,polling=false,signature='',railKey='';
 const chat=()=>chats.find(c=>c.id===selected);
 function details(id){
  if(!meta.has(id))meta.set(id,{type:3,pin:false});
  return meta.get(id);
 }
-function toast(msg){
- clearTimeout(toastTimer);
- $('toast').textContent=msg;$('toast').hidden=false;
- toastTimer=setTimeout(()=>$('toast').hidden=true,3600);
+// Keep the send warning with its draft, even across polling and chat switches.
+const sendProblems=new Map();
+const unconfirmed='发送结果未确认，草稿已保留。请按 Ctrl+Alt+Q 核对 QQ 输入框和聊天记录，避免重发。';
+let brief='',briefTimer;
+function updateFeedback(){
+ const text=brief||sendProblems.get(selected)||'';
+ if($('feedbackText').textContent!==text)$('feedbackText').textContent=text;
+ $('dismissFeedback').hidden=!text||!!brief;
 }
+function briefError(text=''){
+ clearTimeout(briefTimer);
+ brief=text;
+ updateFeedback();
+ if(text)briefTimer=setTimeout(()=>briefError(),4000);
+}
+$('dismissFeedback').onclick=()=>{sendProblems.delete(selected);updateFeedback()};
 const dialog=document.querySelector('dialog');
 function modal(title,...children){
  $('heading').textContent=title;
@@ -116,6 +129,7 @@ function select(id){
  if(busy)return;
  revision++;polling=false;
  selected=id;signature='';
+ briefError();
  pages=pages.filter(p=>p==='contacts'||p==='previous');
  $('input').value=drafts.get(id)||'';
  dialog.close();if(mobile.matches)collapse(true);
@@ -178,7 +192,7 @@ function more(e){
 $('title').onclick=$('more').onclick=more;
 function about(){
  modal('MimicQQ · 拟态QQ',node('p',
- '本机 QQ 桌面桥接\n仅采集当前会话已渲染的文字。QQ 标记为自己发送的消息显示在右侧，其余消息保持左侧显示。可在标题菜单手动标记群聊和联系人。'),
+ '本机 QQ 桌面桥接\n点击 [图片] 或 [视频] 可调用 QQ 查看。QQ 可能先下载视频，播放时可能有声音。发送附件时会在本机暂存副本。QQ 标记为自己发送的消息显示在右侧，其余消息保持左侧显示。可在标题菜单手动标记群聊和联系人。'),
  node('p','置顶、分类和草稿只保留在本次页面中。切换 QQ 账号前请退出服务。'));
 }
 $('logo').onclick=about;
@@ -186,8 +200,16 @@ $('settings').onclick=()=>menu($('settings'),[
  [document.documentElement.classList.contains('dark')?'浅色模式':'深色模式',()=>document.documentElement.classList.toggle('dark'),'moon'],
  ['关于 MimicQQ',about,'info']
 ]);
-async function copy(text){
- try{await navigator.clipboard.writeText(text);toast('已复制')}catch{toast('复制失败，请手动选择文本')}
+async function copy(text,b){
+ const id=selected;
+ try{
+   await navigator.clipboard.writeText(text);
+   if(b){
+     const check=icon('check');
+     b.replaceChildren(check);
+     setTimeout(()=>check.replaceWith(icon('copy')),1200);
+   }
+ }catch{if(selected===id)briefError('复制失败，请手动选择文本。')}
 }
 const input=$('input'),scrollBox=$('scroll');
 const toBottom=()=>{scrollBox.scrollTop=scrollBox.scrollHeight};
@@ -224,7 +246,7 @@ async function loadPage(direction){
    if(direction==='latest')toBottom();else restore();
    updateBottom();
  }catch{
-   if(request===revision)toast('暂时无法加载更多，请稍后再试。');
+   if(request===revision)briefError('暂时无法加载更多，请稍后再试。');
  }finally{
    paging='';box.removeAttribute('aria-busy');
  }
@@ -246,11 +268,77 @@ function watchEdges(box,up,down){
 watchEdges($('chats'),'previous','contacts');
 watchEdges(scrollBox,'older','newer');
 function editable(){return !busy&&!problem&&current===selected&&!!chat()}
+const attachments=new Map();
+const imageName=/\.(png|jpe?g|gif|bmp|webp)$/i;
+function attach(id,files,kind){
+ if(busy||id==null||id!==selected||!files.length)return;
+ const previous=attachments.get(id)||[];
+ if(previous.length+files.length>20)return briefError('一次最多添加 20 张图片。');
+ const added=Array.from(files,file=>({file,kind:kind||(imageName.test(file.name)?'image':'file'),
+   source:kind?'picker':'paste'}));
+ const items=previous.concat(added);
+ if(items.length>1&&items.some(it=>it.kind!=='image'))return briefError('普通文件请单独发送，已有草稿已保留。');
+ if(added.some(it=>it.kind==='image'&&!imageName.test(it.file.name)))return briefError('该格式请使用文件按钮发送。');
+ if(added.some(it=>!it.file.size)||items.reduce((sum,it)=>sum+it.file.size,0)>100*1024*1024)
+   return briefError('附件不能为空，合计不能超过 100 MB。');
+ briefError();
+ attachments.set(id,items);
+ resize();input.focus();
+ $('attachment').scrollTop=$('attachment').scrollHeight;
+}
+for(const kind of ['image','file']){
+ const picker=$(kind+'Picker');
+ $(kind==='image'?'addImage':'addFile').onclick=()=>{
+   const id=selected;
+   picker.value='';
+   picker.onchange=()=>{attach(id,picker.files,kind);picker.value=''};
+   picker.click();
+ };
+}
+input.onpaste=e=>{
+ const data=e.clipboardData;
+ if(!data||!data.types.includes('Files')&&!data.files.length)return;
+ e.preventDefault();
+ if(!data.files.length)return briefError('浏览器未提供文件，请使用附件按钮。');
+ attach(selected,data.files);
+};
+let shownAttachments;
+function showAttachment(items){
+ const list=$('attachment');
+ list.hidden=!items;
+ $('send').title=items?(input.value?'一起发送附件和文字':'发送附件'):'发送消息';
+ $('send').setAttribute('aria-label',$('send').title);
+ if(shownAttachments!==items){
+   shownAttachments=items;
+   list.replaceChildren(...(items||[]).map(({file,kind},index)=>{
+     const chip=node('div','','attachmentItem');
+     const label=items.length>1?'[图片 '+(index+1)+'] ':kind==='image'?'[图片] ':'[文件] ';
+     const name=node('span',label+file.name,'attachmentName');
+     name.title=file.name;
+     const size=file.size<1048576?Math.ceil(file.size/1024)+' KB':(file.size/1048576).toFixed(1)+' MB';
+     const remove=button('',()=>{
+       if(busy||attachments.get(selected)!==items)return;
+       const rest=items.filter((_,i)=>i!==index);
+       if(rest.length)attachments.set(selected,rest);else attachments.delete(selected);
+       briefError();
+       resize();input.focus();
+     },'x');
+     remove.type='button';remove.className='removeAttachment';
+     remove.title='移除'+label+file.name;remove.setAttribute('aria-label',remove.title);
+     chip.append(name,node('small',size),remove);
+     return chip;
+   }));
+ }
+ for(const button of list.querySelectorAll('button'))button.disabled=busy;
+}
 function resize(){
+ const item=attachments.get(selected);
+ showAttachment(item);
  input.style.height='auto';input.style.height=input.scrollHeight+'px';
  const n=[...input.value].length;
- $('count').textContent=n>150?n+'/200':'';
- $('send').disabled=!editable()||!input.value.trim()||n>200||/[\r\n\t]/.test(input.value);
+ const invalid=/[\r\n\t\ufffc]/.test(input.value);
+ $('count').textContent=invalid?'仅限单行纯文本':n>150?n+'/200':'';
+ $('send').disabled=!editable()||(!item&&!input.value.trim())||n>200||invalid;
 }
 input.oninput=()=>{drafts.set(selected,input.value);resize()};
 function insert(t){
@@ -258,14 +346,48 @@ function insert(t){
 }
 $('plus').onclick=()=>menu($('plus'),['收到，谢谢！','好的，稍等一下。','我晚点回复你。'].map(t=>[t,()=>insert(t)]));
 $('emoji').onclick=()=>menu($('emoji'),[...'😀😂😊🥹🤔👍👏🙌🙏👋🎉✨🔥🌿☕'].map(t=>[t,()=>insert(t)]),true);
+async function viewMedia(op,message,index){
+ if(busy||paging)return;
+ if(!editable())return briefError('请先在 QQ 中打开当前会话。');
+ briefError();
+ revision++;polling=false;busy=true;render();
+ try{
+   const result=await api({op,id:selected,message,index});
+   if(!result.ok)briefError(result.problem||'未确认 QQ 是否已打开该消息。');
+ }catch{
+   briefError('无法确认是否已打开，请检查 QQ。');
+ }finally{
+   busy=false;render();void refresh();
+ }
+}
 function message(m){
  const el=node('article','','message'+(m.mine?' mine':''));
  if(m.id!=null)el.dataset.key=m.id;
- if(m.badge)el.append(node('small',m.badge,'badge'));
- if(m.sender)el.append(node('div',m.sender,'sender'));
+ if(m.badge||m.sender){
+   const author=node('div','','author');
+   if(m.badge)author.append(node('small',m.badge,'badge'));
+   if(m.sender)author.append(node('span',m.sender,'sender'));
+   author.title=[m.badge,m.sender].filter(Boolean).join(' ');
+   el.append(author);
+ }
+ if(m.parts){
+   const body=node('div','','body');
+   for(const part of m.parts){
+     if(body.childNodes.length)body.append(' ');
+     if(typeof part==='string'){body.append(part);continue}
+     const video=typeof part==='object'&&Number.isInteger(part?.video);
+     const kind=video?'video':'picture',index=video?part.video:part;
+     if(!Number.isInteger(index)||index<0)continue;
+     const media=button(video?'[视频]':'[图片]',()=>viewMedia(kind,m.id,index));
+     media.className=kind;
+     media.title=video?'用 QQ 播放，可能先下载并发出声音':'用 QQ 图片查看器打开';
+     body.append(media);
+   }
+   el.append(body);
+ }else if(m.text)el.append(node('div',m.text,'body'));
  if(m.text){
-   const b=button('',()=>copy(m.text),'copy');b.title='复制正文';b.className='copy';
-   el.append(node('div',m.text,'body'),b);
+   const b=button('',()=>copy(m.text,b),'copy');b.title='复制正文';b.className='copy';
+   el.append(b);
  }
  if(m.status)el.append(node('small',m.status,'delivery'));
  return m.stamp?[node('div',m.stamp,'stamp'),el]:[el];
@@ -293,7 +415,7 @@ function render(){
    if(!messages.length){
      const empty=node('div','','empty');
      empty.append(icon('logo'),node('h2',!c?'MimicQQ':c.name),
-       node('p',problem||(busy?'正在打开会话…':!c?'从左侧选择一个会话':other?'该会话还没有可用的本地记录。':'暂无可显示的文字消息。')));
+       node('p',problem||(busy?'正在打开会话…':!c?'从左侧选择一个会话':other?'该会话还没有可用的本地记录。':'暂无消息。')));
      if(problem)empty.append(button('重新连接',refresh));
      thread.append(empty);
    }
@@ -302,16 +424,15 @@ function render(){
  }
  const notice=$('notice');
  notice.replaceChildren();
- if(busy)notice.textContent='正在操作 QQ，请暂时不要打字或切换窗口。';
- else if(problem&&messages.length)notice.textContent='当前仅显示缓存。'+problem;
- else if(other&&!problem){
-   notice.textContent=messages.length?'当前显示上次读取的记录。':'';
+ if(problem&&messages.length)notice.textContent='当前仅显示缓存。'+problem;
+ else if(other&&!problem&&!busy){
    const open=button('在 QQ 中打开该会话',()=>runAction('open'));
    open.className='open';notice.append(open);
  }
  input.disabled=!c||busy;
- for(const id of ['plus','emoji'])$(id).disabled=input.disabled;
+ for(const id of ['plus','emoji','addImage','addFile'])$(id).disabled=input.disabled;
  input.placeholder=!c?'等待选择会话':'给 '+c.name+' 发送消息';
+ updateFeedback();
  resize();
 }
 function applyState(state){
@@ -328,7 +449,7 @@ function applyState(state){
  }
  if(state.selected!==null)cache.set(state.selected,state.messages);
  while(cache.size>8)cache.delete(cache.keys().next().value);
- const echoes=state.messages.filter(m=>m.mine);
+ const echoes=state.messages.filter(m=>m.mine&&!m.parts&&!m.preview);
  const consumed=new Map();
  for(const entry of [...outbox]){
    if(entry.chat!==state.selected||entry.status==='发送中…')continue;
@@ -361,6 +482,7 @@ async function runAction(op){
  if(busy||!chat()||problem)return;
  const id=selected,send=op==='send';
  if(send&&current!==id)return;
+ if(!send)briefError();
  // Ignore snapshots requested before this action.
  revision++;polling=false;busy=true;
  let state,entry,reload=true;
@@ -380,7 +502,8 @@ async function runAction(op){
    state=result.state;
    reload=!state||result.refresh;
    if(!result.ok&&result.problem){
-     modal(send?'未发送':'未能切换会话',node('p',result.problem));
+     if(send)sendProblems.set(id,result.problem);
+     else if(result.problem!==state?.error)briefError(result.problem);
      return;
    }
    if(!result.ok)throw Error();
@@ -389,7 +512,8 @@ async function runAction(op){
      drafts.delete(id);
    }
  }catch{
-   modal('请检查官方 QQ',node('p',send?'发送结果未确认，草稿已保留。请核对 QQ 聊天记录和草稿后再操作，避免重复发送。':'未能确认切换结果。请检查 QQ 窗口、会话标题和草稿。'));
+   if(send)sendProblems.set(id,unconfirmed);
+   else briefError('切换结果未确认，请核对 QQ 当前会话和草稿。');
  }finally{
    if(entry&&entry.status==='发送中…'){
      outbox.splice(outbox.indexOf(entry),1);
@@ -398,13 +522,46 @@ async function runAction(op){
    busy=false;
    if(state)applyState(state);
    render();
-   if(selected===id&&editable()&&!dialog.open&&document.hasFocus())input.focus();
+   if(selected===id&&editable()&&!sendProblems.has(id)&&!dialog.open&&document.hasFocus())input.focus();
    if(reload)void refresh();
+ }
+}
+async function sendAttachment(id,items){
+ const {file,kind,source}=items[0];
+ const caption=new TextEncoder().encode(input.value);
+ const batch=items.length>1;
+ const manifest=batch?new TextEncoder().encode(JSON.stringify(items.map(({file})=>[file.name,file.size]))):null;
+ revision++;polling=false;busy=true;render();
+ try{
+   const body=batch?new Blob([caption,manifest,...items.map(it=>it.file)]):caption.length?new Blob([caption,file]):file;
+   const response=await fetch('/attachment',{method:'POST',body,
+     headers:{Authorization:headers.Authorization,
+       'Content-Type':batch?'application/x-mimicqq-images':caption.length?'application/x-mimicqq-mixed':'application/octet-stream',
+       'X-Text-Bytes':String(caption.length),
+       'X-Chat':String(id),'X-Kind':kind,'X-Source':batch?'paste':source,
+       ...(batch?{'X-Manifest-Bytes':String(manifest.length)}:{'X-Name':encodeURIComponent(file.name)})}});
+   const result=await response.json();
+   if(result.ok){
+     attachments.delete(id);
+     drafts.delete(id);
+     input.value='';
+     toBottom();
+   }else sendProblems.set(id,result.problem||unconfirmed);
+ }catch{
+   sendProblems.set(id,unconfirmed);
+ }finally{
+   busy=false;render();
+   if(selected===id&&editable()&&!sendProblems.has(id)&&!dialog.open&&document.hasFocus())input.focus();
+   void refresh();
  }
 }
 $('composer').onsubmit=e=>{
  e.preventDefault();
  if($('send').disabled)return;
+ sendProblems.delete(selected);
+ briefError();
+ const attachment=attachments.get(selected);
+ if(attachment)return sendAttachment(selected,attachment);
  runAction('send');
 };
 input.onkeydown=e=>{

@@ -18,6 +18,13 @@ class Message:
     raw: str
     display: dict
     size: int
+    row_id: str = ""
+    pictures: tuple = ()
+    videos: tuple = ()
+
+    def same_media(self, row):
+        return (self.pictures==tuple(row.get("pictures",()))
+                and self.videos==tuple(row.get("videos",())))
 
     def onebot(self, key, name):
         return dict(time=self.time, self_id=10001, post_type="message",
@@ -26,34 +33,98 @@ class Message:
                     sender=dict(user_id=key, nickname=name),
                     message=[dict(type="text", data=dict(text=self.raw))])
 
+def matching_rows(previous, records, shared):
+    """Bodies already align. Require evidence before accepting changes in QQ's labels."""
+    anchors=set()
+    required=0
+    for message,row in zip(previous,records):
+        row_id=row.get("rowId","")
+        same_row=bool(row_id and row_id==message.row_id)
+        if not same_row and (row_id in shared or message.row_id in shared):
+            return False  # A still-live row is aligned to a different occurrence.
+        preview=message.display.get("preview") or row.get("preview")
+        if same_row and preview:
+            # A placeholder can acquire its body on a later UIA read.
+            continue
+        same_media=message.same_media(row)
+        if message.raw==row["raw"] and same_media:
+            if preview and row_id and message.row_id:
+                # Two identical labels alone cannot identify different files, etc.
+                required=max(required,1)
+            elif not preview and not message.pictures and not message.videos:
+                anchors.add(message.raw)
+            continue
+        old=message.display
+        # Opening QQKit can change the sender label without changing the image.
+        if (same_row and (message.pictures or message.videos) and same_media and old["mine"]==row["mine"]
+                and old["parts"]==row["parts"]):
+            continue
+        if (old["mine"]!=row["mine"] or old["badge"]!=row["badge"]
+                or old["stamp"] and row["stamp"] and old["stamp"]!=row["stamp"]):
+            return False
+        # QQ sometimes publishes a prefix before the full group nickname.
+        a,b=old["sender"],row["sender"]
+        if not (a.startswith(b) or b.startswith(a)):
+            return False
+        if not same_row:
+            # Rebuilt images alone need a text anchor. A partial name or
+            # missing timestamp needs two distinct unchanged text messages.
+            required=max(required,1 if message.raw==row["raw"] else 2)
+    return len(anchors)>=required
+
+
 def merge_messages(previous, records, older):
     """Align contiguous windows, including a page contained inside cached history."""
-    old=[m.raw for m in previous]
-    new=[r["raw"] for r in records]
-    if not new:
+    if not records:
         return previous, []
+    shared={m.row_id for m in previous if m.row_id}.intersection(r.get("rowId") for r in records)
+    previews=shared.intersection(
+        {m.row_id for m in previous if m.display.get("preview")} |
+        {r.get("rowId") for r in records if r.get("preview")})
+    old=[m.row_id if m.row_id in previews else
+         (m.display["text"],len(m.pictures),len(m.videos)) for m in previous]
+    new=[r["rowId"] if r.get("rowId") in previews else
+         (r["text"],len(r.get("pictures",())),len(r.get("videos",()))) for r in records]
     start=-len(new) if older else len(old)
     best=0
     offsets=range(1-len(new),len(old))
     for i in offsets if older else reversed(offsets):
         left,right=max(0,i),min(len(old),i+len(new))
         if right-left>best and old[left:right]==new[left-i:right-i]:
+            if not matching_rows(previous[left:right],records[left-i:right-i],shared):
+                continue
             start,best=i,right-left
             if best==min(len(old),len(new)): break
     merged=previous[:max(0,start)]
     fresh=[]
     for i,row in enumerate(records,start):
         display={key:row[key] for key in ("stamp","badge","sender","text","mine")}
+        if row.get("preview"):
+            display["preview"]=True
         if 0<=i<len(previous):
             prior=previous[i]
-            msg=Message(prior.id,prior.time,prior.raw,display,0)
+            changed=not prior.same_media(row)
+            msg=Message(next(ids) if changed else prior.id,prior.time,row["raw"],display,0)
         else:
             msg=Message(next(ids),int(time.time()),row["raw"],display,0)
             if i>=len(previous): fresh.append(msg)
-        msg.size=len(msg.raw.encode())+sum(len(t.encode()) for t in display.values() if isinstance(t,str))
+        msg.row_id=row.get("rowId","")
+        msg.size=len(msg.row_id)+len(msg.raw.encode())+sum(len(t.encode()) for t in display.values() if isinstance(t,str))
+        if row.get("pictures") or row.get("videos"):
+            msg.pictures=tuple(row.get("pictures",()))
+            msg.videos=tuple(row.get("videos",()))
+            display["parts"]=row["parts"]
+            msg.size+=sum(map(len,msg.pictures+msg.videos))+len(json.dumps(display["parts"]))
         merged.append(msg)
     merged.extend(previous[max(0,start+len(new)):])
     return merged,fresh
+
+
+class AttachmentError(RuntimeError):
+    def __init__(self, message, phase, line):
+        super().__init__(message)
+        self.phase = phase
+        self.line = line
 
 
 class Worker:
@@ -75,7 +146,10 @@ class Worker:
             if not data.get("checkpoint"): break
             self.proc.stdin.write("false\n" if interrupt and interrupt.is_set() else "true\n")
             self.proc.stdin.flush()
-        if "error" in data: raise RuntimeError(data["error"])
+        if "error" in data:
+            if request.get("op") == "attachment" and "phase" in data:
+                raise AttachmentError(data["error"], data["phase"], data.get("line"))
+            raise RuntimeError(data["error"])
         return data
 
 @contextmanager
@@ -222,6 +296,35 @@ class Bridge:
             fresh = self.sync()
             key = self.current
             return [m.onebot(key, self.names[key]) for m in fresh]
+
+    def view_media(self, key, message_id, index, kind):
+        with self.lock:
+            if (kind not in ("picture","video") or key is None or key!=self.current or type(message_id) is not int
+                    or type(index) is not int):
+                raise ValueError("Invalid media request")
+            msg=next((m for m in self.history.get(key,()) if m.id==message_id),None)
+            if not msg or not msg.row_id:
+                raise ValueError("Message unavailable")
+            items=msg.videos if kind=="video" else msg.pictures
+            if not 0<=index<len(items):
+                raise ValueError("Media unavailable")
+            return self.worker(op=kind,title=self.names[key],session=self.session,
+                               rowId=msg.row_id,mediaId=items[index],index=index,
+                               parts=msg.display["parts"],mine=msg.display["mine"])
+
+    def send_attachment(self, key, kind, path, source="picker", text="", additional=()):
+        """Only the local client supplies a staged file, never a OneBot path."""
+        with self.lock:
+            if (type(key) is not int or key != self.current or key not in self.names
+                    or not self.session or kind not in ("image", "file")
+                    or source not in ("picker", "paste") or not path.is_file()
+                    or additional and (kind != "image" or source != "paste" or len(additional) > 19
+                                       or not all(item.is_file() for item in additional))
+                    or not isinstance(text,str) or len(text)>200 or not text.isprintable() or "\ufffc" in text):
+                raise ValueError("Attachment target unavailable")
+            batch = {"additional":[str(item) for item in additional]} if additional else {}
+            return self.worker(op="attachment", title=self.names[key], session=self.session,
+                               kind=kind, path=str(path), source=source, text=text, **batch)
 
     def send_text(self, key, text):
         with self.lock:

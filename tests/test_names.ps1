@@ -47,7 +47,11 @@ $nodes=@(
  New-TestNode $text '' ''
  New-TestNode $text 'world' ''
 )
-$walker | Add-Member ScriptMethod GetParent {param($node) @{Current=@{ClassName=$node.ParentClass}}}
+$walker | Add-Member ScriptMethod GetParent {
+ param($node)
+ if($node.Parent){return $node.Parent}
+ @{Current=@{ClassName=$node.ParentClass}}
+}
 $row=Get-MessageRow $nodes $walker
 if($row.text -cne 'hello world' -or !$row.mine){throw 'Text or outer message direction'}
 if((Get-MessageRow $nodes[1..4] $walker).mine){throw 'Other direction'}
@@ -74,3 +78,143 @@ if(!$row.mine -or $row.stamp -cne '12:35' -or $row.badge -cne 'LV.12 Admin' -or
 $row=Get-MessageRow $groupRow[7..8] $walker
 if(!$row.mine -or $row.sender -or $row.badge -or $row.stamp -or !$row.text){throw 'Private fields'}
 'PASS: group and private message fields'
+
+function New-TestPicture($number){
+ $pic=[pscustomobject](New-TestNode ([Windows.Automation.ControlType]::Image) '' 'foo pic-element')
+ $pic | Add-Member NoteProperty Number $number
+ $pic | Add-Member ScriptMethod GetRuntimeId {return @(42,$this.Number)}
+ return $pic
+}
+$first=New-TestPicture 1
+$second=New-TestPicture 2
+$message=[pscustomobject](New-TestNode $group '' 'message')
+$message | Add-Member ScriptMethod GetRuntimeId {return @(42,3)}
+$plain=Get-MessageRow $groupRow $walker $message
+if($plain.rowId -ne '42,3' -or $plain.pictures){throw 'Missing text row identity'}
+$single=Get-MessageRow @($first) $walker $message
+if($single.raw -cne '[图片]' -or $single.text -or $single.parts.Count -ne 1 -or
+   $single.parts[0] -ne 0 -or $single.rowId -ne '42,3'){throw 'Lost standalone picture'}
+$children=@($groupRow[7],$first,$groupRow[8],$second)
+$mixed=Get-MessageRow $children $walker $message
+if(($mixed.parts -join '|') -cne '0|12:45 LV.7 hello|1' -or
+   ($mixed.pictures -join '|') -cne '42,1|42,2'){throw 'Lost picture order'}
+$start=$source.IndexOf('function Find-Media')
+Invoke-Expression $source.Substring($start,$source.IndexOf('function Get-ViewerWindows')-$start)
+function Get-Nodes {return ,$script:children}
+$request=@{rowId='42,3';parts=$mixed.parts;mine=$mixed.mine;op='picture';mediaId='42,2';index=1}
+if((Find-Media @($message) $request) -ne $second){throw 'Wrong picture'}
+foreach($bad in @(@{rowId='gone'},@{index=0},@{parts=@(0,'changed',1)},@{mediaId='gone'},
+                  @{parts=@('0','12:45 LV.7 hello',1)},@{mine=(!$mixed.mine)})){
+ $stale=$request.Clone()
+ foreach($key in $bad.Keys){$stale[$key]=$bad[$key]}
+ try{Find-Media @($message) $stale;throw 'Accepted stale picture'}
+ catch{if($_.Exception.Message -ne 'Media expired'){throw}}
+}
+'PASS: picture-only, mixed text, individual picture targets and stale rows'
+
+# The cached nickname is stale when the viewer closes. Use a JSON round trip,
+# including the single numeric image slot, as the real worker receives it.
+$children=@($groupRow[2],$groupRow[5],$groupRow[7],$first)
+$cached=Get-MessageRow $children $walker $message
+$request=ConvertFrom-Json (ConvertTo-Json -Compress -InputObject @{
+ rowId=$cached.rowId;parts=$cached.parts;mine=$cached.mine;op='picture';mediaId='42,1';index=0
+})
+$children[1].Cached.Name='A'
+$live=Get-MessageRow $children $walker $message
+# Resolve header parents through the same fake UIA walker inside Find-Media.
+$parseRow=(Get-Command Get-MessageRow).ScriptBlock
+function Get-MessageRow($nodes,$targets,$row){& $script:parseRow $nodes $script:walker -targets $targets -row $row}
+if($cached.raw -ceq $live.raw -or (Find-Media $message $request) -ne $first){throw 'Changed nickname blocked image'}
+'PASS: same picture after closing viewer with updated nickname'
+
+# QQNT's flattened list can omit the parent that identifies a video.
+$preview=New-TestPicture 9
+$preview.Cached.ClassName='msg-preview msg-preview--video video-element'
+$preview | Add-Member NoteProperty Current $preview.Cached
+$cover=New-TestNode ([Windows.Automation.ControlType]::Image) '' 'image pic-no-drag'
+$mask=New-TestNode $group '' 'file-status-mask file-status-mask--show'
+$cover.Parent=$mask.Parent=$preview
+$children=@($cover,$mask)
+$video=Get-MessageRow $children
+if($video.raw -cne '[视频]' -or $video.parts.Count -ne 1 -or $video.parts[0].video -ne 0 -or
+   $video.videos[0] -ne '42,9' -or $video.pictures){throw 'Video missing or doubled'}
+$request=ConvertFrom-Json (ConvertTo-Json -Depth 5 -Compress -InputObject @{
+ rowId='42,3';parts=$video.parts;mine=$video.mine;op='video';mediaId='42,9';index=0
+})
+if((Find-Media $message $request) -ne $preview){throw 'Wrong video'}
+$others=New-TestNode $group '' 'message-container message-container--others'
+$avatar=New-TestNode $group '头像昵称' 'avatar-span'
+$children=@($others,$avatar,$cover,$mask)
+$compact=Get-MessageRow $children
+if($compact.sender -cne '头像昵称' -or $compact.badge -or $compact.stamp -or $compact.text -or
+   $compact.parts.Count -ne 1 -or $compact.mine){throw 'Compact video header'}
+if((Find-Media $message $request) -ne $preview){throw 'Avatar label affected video target'}
+$header=Get-MessageRow @($groupRow[0],$groupRow[1],$others,$avatar,$groupRow[3],$groupRow[5],$cover,$mask)
+if($header.sender -cne 'A' -or $header.badge -cne 'LV.12' -or $header.stamp -cne '12:35'){
+ throw 'Explicit video metadata lost'
+}
+if((Get-MessageRow @($groupRow[2],$avatar,$cover)).sender){throw 'Self avatar used as sender'}
+if((Get-MessageRow @($others,$avatar,$avatar,$cover)).sender){throw 'Ambiguous avatars'}
+if((Get-MessageRow @($others,$groupRow[7],$avatar,$cover)).sender){throw 'Nested avatar used as sender'}
+if((Get-MessageRow @($others,$avatar,$first)).sender){throw 'Non-video header changed'}
+$avatar.Cached.Name='头像'
+if((Get-MessageRow @($others,$avatar,$cover)).sender){throw 'Generic avatar label used as sender'}
+'PASS: compact video sender, explicit metadata, self and ambiguous avatar guards'
+$request.op='picture'
+try{Find-Media $message $request;throw 'Video accepted as picture'}
+catch{if($_.Exception.Message -ne 'Media expired'){throw}}
+$both=Get-MessageRow @($first,$preview,$cover,$mask,$groupRow[8])
+if($both.parts.Count -ne 3 -or $both.parts[0] -ne 0 -or $both.parts[1].video -ne 0 -or
+   $both.parts[2] -ne $groupRow[8].Cached.Name){throw 'Mixed media order'}
+$cover.Parent=$mask.Parent=@{Current=@{ClassName='other-file'}}
+$transfer=Get-MessageRow @($cover,$mask)
+if($transfer.videos -or $transfer.text -cne '[未识别消息]'){throw 'Download mistaken for video or discarded'}
+'PASS: video parent lookup, no duplicate preview, mixed media, no playback'
+
+$empty=Get-MessageRow @()
+if($empty.text -cne '[未识别消息]' -or !$empty.preview -or $empty.raw -cne $empty.text){throw 'Empty row'}
+$custom=New-TestNode ([Windows.Automation.ControlType]::Custom) 'Readable detail' 'future-control'
+$action=New-TestNode ([Windows.Automation.ControlType]::Button) 'Do not copy' 'action'
+$named=Get-MessageRow @($groupRow[7],$custom,$action)
+if(!$named.preview -or $named.text -cne 'Readable detail' -or $named.raw -cne $named.text){throw 'Custom content'}
+$avatar.Cached.Name='member'
+$headerOnly=Get-MessageRow @($others,$avatar,$groupRow[3],$groupRow[5])
+if($headerOnly.sender -cne 'A' -or $headerOnly.badge -cne 'LV.12' -or
+   $headerOnly.text -cne '[未识别消息]'){throw 'Header-only row'}
+foreach($example in @(
+ @('ptt-element','语音'),@('file-element','文件'),@('face-element','表情'),
+ @('reply-element','引用'),@('ark-element','卡片'),@('multi-forward-element','聊天记录'),
+ @('link-element','链接'),@('mini-program-element','小程序'),@('gray-tip-message','系统提示'),
+ @('location-element','位置'),@('red-packet-element','红包'),@('call-element','通话'),
+ @('future-element','未识别内容')
+)){
+ $control=New-TestNode $group '' $example[0]
+ $parsed=Get-MessageRow @($others,$avatar,$control)
+ if(!$parsed.preview -or $parsed.text -cne "[$($example[1])]" -or $parsed.sender -cne 'member'){
+   throw "Missing preview for $($example[0])"
+ }
+}
+$file=New-TestNode $group 'example.txt' 'file-element'
+$fileName=New-TestNode $text 'example.txt' ''
+$details=New-TestNode $text '24 KB' ''
+foreach($body in @(@($file,$fileName,$details),@($file,$details))){
+ $parsed=Get-MessageRow $body
+ if(($parsed.text -split 'example.txt').Count -ne 2 -or $parsed.text -notlike '*24 KB*'){throw 'Lost or duplicated file details'}
+}
+$icon=New-TestNode $group 'Decoration' 'msg-qzone-feed'
+$tip=New-TestNode $group '' 'gray-tip-message no-copy'
+$tipInner=New-TestNode $group '' 'gray-tip-element'
+$parsed=Get-MessageRow @($icon,$tip,$tipInner,$fileName)
+if($parsed.text -cne '[系统提示] example.txt'){throw 'Duplicated system tip or leaked decoration'}
+$reply=New-TestNode $group '' 'reply-element no-copy'
+$face=New-TestNode $group '' 'face-element'
+$parsed=Get-MessageRow @($reply,$first,$fileName,$face,$face)
+if(($parsed.parts -join '|') -cne '[引用]|0|example.txt|[表情]|[表情]'){throw 'Mixed control ordering'}
+$wrapper=New-TestNode $group '' 'ml-item'
+$extra=New-TestNode $group '' 'ml-item'
+$selected=@(Get-MessageRows @($wrapper,$message,$extra))
+if($selected.Count -ne 2 -or $selected[0] -ne $message -or $selected[1] -ne $extra){throw 'Wrapper count'}
+function Get-Nodes {throw 'Simulated stale UIA row'}
+$failed=Read-MessageRow $message
+if(!$failed.preview -or $failed.rowId -ne '42,3' -or !$failed.text){throw 'Lost unreadable row'}
+'PASS: text previews, header-only and unknown rows, mixed order, wrapper and UIA error isolation'

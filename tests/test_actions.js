@@ -12,17 +12,44 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    const errors=[];
    page.on('pageerror',err=>errors.push(err.message));
    let current=1,sends=0,opens=0,count=0;
+   const pictures=[],videos=[],attachments=[],batches=[];
    const state=id=>({
      current,selected:id,caption:'MimicQQ test',pages:[],error:'',
      chats:[{id:1,name:'First'},{id:2,name:'Second'}],
-     messages:[{id,text:'cached '+id},...Array.from({length:id===1?count:0},
-       (_,i)=>({id:50+i,mine:true,text:'repeat'}))]
+     messages:[{id,text:'cached '+id},{id:9,text:'mixed',parts:[0,'mixed',1]},
+       {id:10,text:'[图片]'},{id:11,text:'',badge:'LV.12 群主',sender:'Video author',parts:[{video:0}]},{id:12,text:'[视频]'},
+       {id:13,text:'[未识别消息]',preview:true},{id:14,text:'[文件] <test>.txt',preview:true},
+       ...Array.from({length:id===1?count:0},
+       (_,i)=>({id:50+i,mine:true,text:'repeat',badge:'LV.8 成员',sender:i?'长昵称'.repeat(36):'我'}))]
    });
    await page.route('**/*',async route=>{
      const url=new URL(route.request().url());
      if(url.pathname==='/window')return route.fulfill({status:403});
+     if(url.pathname==='/attachment'){
+       const req=route.request(),h=req.headers();
+       const length=Number(h['x-text-bytes']),data=req.postDataBuffer();
+       if(h['content-type']==='application/x-mimicqq-images'){
+         const end=length+Number(h['x-manifest-bytes']);
+         const items=JSON.parse(data.subarray(length,end).toString());
+         batches.push([h['x-chat'],h['x-kind'],h['x-source'],data.subarray(0,length).toString(),items,data.subarray(end).toString()]);
+         return route.fulfill({json:batches.length===1?{ok:false,problem:'图文不匹配，未点击发送。'}:{ok:true}});
+       }
+       assert.equal(h['content-type'],length?'application/x-mimicqq-mixed':'application/octet-stream');
+       attachments.push([h['x-chat'],h['x-kind'],h['x-source'],decodeURIComponent(h['x-name']),
+                         data.subarray(0,length).toString(),data.subarray(length).toString(),h.authorization]);
+       return route.fulfill({json:{ok:attachments.length!==2}});
+     }
      if(url.pathname==='/api'){
        const {id,op}=route.request().postDataJSON();
+       if(op==='video'){
+         videos.push(route.request().postDataJSON());
+         return route.fulfill({json:{ok:true}});
+       }
+       if(op==='picture'){
+         pictures.push(route.request().postDataJSON());
+         if(pictures.length===1)return route.fulfill({json:{ok:false,problem:'图片已过期'}});
+         return route.fulfill({json:{ok:true}});
+       }
        if(op==='open'){
          opens++;
          await sleep(400);
@@ -47,13 +74,172 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    await page.goto('http://localhost/#test');
    const click=id=>page.locator('.row[data-key="'+id+'"]').click();
    const ready=()=>page.waitForSelector('#input:enabled');
+   const feedback=async expected=>{
+     await ready();
+     assert.equal(await page.locator('dialog[open],#toast').count(),0);
+     assert.match(await page.textContent('#feedbackText'),expected);
+   };
    await ready();
+   await page.keyboard.press('Control+k');
+   assert.equal(await page.textContent('dialog[open] #heading'),'搜索聊天');
+   await page.keyboard.press('Escape');
+   await page.click('#logo');
+   assert.equal(await page.textContent('dialog[open] #heading'),'MimicQQ · 拟态QQ');
+   await page.click('#close');
+   await feedback(/^$/);
+   // Mock the clipboard inside the test page, including the denied case.
+   await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{
+     value:{writeText:async()=>{throw Error()}}
+   }));
+   const copy=page.locator('article[data-key="1"] .copy');
+   const copyIcon=await copy.innerHTML();
+   await copy.evaluate(b=>b.click());
+   await feedback(/复制失败/);
+   await page.waitForSelector('#feedbackText:empty',{state:'attached',timeout:5500});
+   await page.evaluate(()=>navigator.clipboard.writeText=async()=>{});
+   await copy.evaluate(b=>b.click());
+   assert.notEqual(await copy.innerHTML(),copyIcon);
+   await feedback(/^$/);
+   await page.waitForFunction(html=>document.querySelector('article[data-key="1"] .copy').innerHTML===html,copyIcon);
+   await page.fill('#input','draft');
+   async function choose(button,name,mimeType){
+     const waiting=page.waitForEvent('filechooser');
+     await page.click(button);
+     await (await waiting).setFiles({name,mimeType,buffer:Buffer.from('sample')});
+   }
+   async function paste(name,type){
+     return page.locator('#input').evaluate((input,{name,type})=>{
+       const data=new DataTransfer();
+       data.setData('text/plain','ignore when file present');
+       for(const fileName of Array.isArray(name)?name:[name]){
+         if(fileName)data.items.add(new File(['data'],fileName,{type}));
+       }
+       return input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,cancelable:true}));
+     },{name,type});
+   }
+   await choose('#addImage','photo.png','image/png');
+   assert.equal(await page.textContent('.attachmentName'),'[图片] photo.png');
+   await page.click('.removeAttachment');
+   assert(await page.isHidden('#attachment'));
+   await choose('#addFile','图片.gif','image/gif');
+   assert.equal(await page.textContent('.attachmentName'),'[文件] 图片.gif');
+   assert.equal(attachments.length,0);
+   await page.click('#send');
+   await ready();
+   assert.deepEqual(attachments,[['1','file','picker','图片.gif','draft','sample','Bearer test']]);
+   await feedback(/^$/);
+   assert.equal(await page.inputValue('#input'),'');
+   assert.equal(await paste('',''),true);
+   assert.equal(await paste('image.png','image/png'),false);
+   assert.equal(await page.textContent('.attachmentName'),'[图片] image.png');
+   await page.fill('#input','x'.repeat(201));
+   assert(await page.isDisabled('#send'));
+   await page.fill('#input','a\nb');
+   assert(await page.isDisabled('#send'));
+   const caption=' 图文 🙂 + 100% ';
+   await page.fill('#input',caption);
+   await page.press('#input','Enter');
+   await feedback(/发送结果未确认/);
+   assert(await page.isVisible('#attachment'));
+   assert.equal(await page.inputValue('#input'),caption);
+   await page.click('#dismissFeedback');
+   await feedback(/^$/);
+   assert.equal(attachments.length,2);
+   assert.deepEqual(attachments[1],['1','image','paste','image.png',caption,'data','Bearer test']);
+   await page.click('#send');
+   await ready();
+   assert.deepEqual(attachments[2],attachments[1]);
+   assert(await page.isHidden('#attachment'));
+   assert.equal(await page.inputValue('#input'),'');
+   assert.equal(sends,0);
+   assert.equal(await paste('文档 1.pdf','application/pdf'),false);
+   assert.equal(await page.textContent('.attachmentName'),'[文件] 文档 1.pdf');
+   assert.equal(await page.locator('article[data-key="13"] .body').textContent(),'[未识别消息]');
+   assert.equal(await page.locator('article[data-key="14"] .body').textContent(),'[文件] <test>.txt');
+   assert.equal(await page.locator('article[data-key="14"] .body button').count(),0);
+   assert.deepEqual(await page.locator('.picture').allTextContents(),['[图片]','[图片]']);
+   await page.locator('.picture').nth(1).click();
+   await ready();
+   assert.deepEqual(pictures,[{op:'picture',id:1,message:9,index:1}]);
+   await feedback(/图片已过期/);
+   await page.locator('.picture').nth(1).click();
+   await ready();
+   assert.equal(pictures.length,2);
+   await feedback(/^$/);
+   assert.deepEqual(pictures[1],pictures[0]);
+   assert.deepEqual(await page.locator('button.video').allTextContents(),['[视频]']);
+   assert.equal(await page.locator('article:has(button.video) .sender').textContent(),'Video author');
+   const author=await page.locator('article:has(button.video)').evaluate(el=>{
+     const badge=el.querySelector('.badge'),sender=el.querySelector('.sender');
+     const a=badge.getBoundingClientRect(),b=sender.getBoundingClientRect();
+     return {
+       badge:badge.textContent,sizes:[getComputedStyle(badge).fontSize,getComputedStyle(sender).fontSize],
+       sameLine:a.right<b.left&&Math.abs(a.top-b.top)<5,
+       aboveBody:Math.max(a.bottom,b.bottom)<=el.querySelector('.body').getBoundingClientRect().top
+     };
+   });
+   assert.deepEqual(author,{badge:'LV.12 群主',sizes:['12px','14px'],sameLine:true,aboveBody:true});
+   assert.equal(videos.length,0);
+   await page.locator('button.video').click();
+   await ready();
+   assert.deepEqual(videos,[{op:'video',id:1,message:11,index:0}]);
+   assert.equal(await page.inputValue('#input'),'');
    await click(2);
    await ready();
+   assert(await page.isHidden('#attachment'));
    await click(1);
    assert.equal(await page.locator('.body').first().textContent(),'cached 1');
    assert(await page.locator('#input').isDisabled());
    await ready();
+   assert.equal(await page.textContent('.attachmentName'),'[文件] 文档 1.pdf');
+   await page.click('#send');
+   await ready();
+   assert.deepEqual(attachments[3],['1','file','paste','文档 1.pdf','','data','Bearer test']);
+   assert.equal(attachments.length,4);
+   assert(await page.isHidden('#attachment'));
+   const choosing=page.waitForEvent('filechooser');
+   await page.click('#addImage');
+   const picker=await choosing;
+   assert(picker.isMultiple());
+   await picker.setFiles(['图.png','two.png'].map((name,i)=>({name,mimeType:'image/png',buffer:Buffer.from('P'+i)})));
+   await paste('图.png','image/png');
+   await paste('third.png','image/png');
+   await paste('not-image.pdf','application/pdf');
+   await feedback(/普通文件请单独发送/);
+   const names=()=>page.locator('.attachmentName').allTextContents();
+   assert.deepEqual(await names(),['[图片 1] 图.png','[图片 2] two.png','[图片 3] 图.png','[图片 4] third.png']);
+   await page.locator('.removeAttachment').nth(1).click();
+   assert.deepEqual(await names(),['[图片 1] 图.png','[图片 2] 图.png','[图片 3] third.png']);
+   await page.fill('#input',caption);
+   assert.equal(batches.length,0);
+   await page.press('#input','Enter');
+   await feedback(/图文不匹配，未点击发送/);
+   assert.equal((await names()).length,3);
+   assert.equal(await page.inputValue('#input'),caption);
+   assert.deepEqual(batches[0],['1','image','paste',caption,[['图.png',2],['图.png',4],['third.png',4]],'P0datadata']);
+   assert.equal(batches.length,1);
+   await page.click('#send');
+   await feedback(/^$/);
+   assert.deepEqual(batches,[batches[0],batches[0]]);
+   assert(await page.isHidden('#attachment'));
+   assert.equal(await page.inputValue('#input'),'');
+   assert.equal(sends,0);
+   await paste(['a.png','b.txt'],'image/png');
+   assert(await page.isHidden('#attachment'));
+   await paste(['a.png','b.png'],'image/png');
+   assert.deepEqual(await names(),['[图片 1] a.png','[图片 2] b.png']);
+   await paste(Array(19).fill('same.png'),'image/png');
+   await feedback(/20 张图片/);
+   assert.equal((await names()).length,2);
+   await paste(Array(18).fill('same.png'),'image/png');
+   assert.equal((await names()).length,20);
+   await page.press('#input','Enter');
+   await ready();
+   assert.equal(batches.length,3);
+   assert.equal(batches[2][3],'');
+   assert.equal(batches[2][4].length,20);
+   assert.equal(batches[2][5],'data'.repeat(20));
+   assert(await page.isHidden('#attachment'));
    for(let i=1;i<=2;i++){
      await page.fill('#input','repeat');
      await page.press('#input','Enter');
@@ -67,18 +253,33 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    await page.waitForSelector('article[data-key="51"]');
    assert.equal(await page.locator('.delivery').count(),0);
    assert.equal(await page.locator('.mine').count(),2);
+   const mine=page.locator('.mine .author');
+   assert(await mine.first().evaluate(el=>
+     Math.abs(el.getBoundingClientRect().right-el.querySelector('.sender').getBoundingClientRect().right)<1));
+   assert.equal(await mine.last().getAttribute('title'),'LV.8 成员 '+'长昵称'.repeat(36));
+   assert(await mine.last().evaluate(el=>{
+     const sender=el.querySelector('.sender');
+     return el.scrollWidth===el.clientWidth&&sender.scrollWidth>sender.clientWidth;
+   }));
    await page.fill('#input','uncertain');
    await page.press('#input','Enter');
-   await page.waitForSelector('dialog[open]');
+   await feedback(/发送结果未确认/);
    assert.equal(await page.inputValue('#input'),'uncertain');
    assert.equal(await page.locator('.delivery').count(),0);
-   await page.click('#close');
+   await sleep(1450);
+   await feedback(/发送结果未确认/);
    await click(2);
-   await page.waitForSelector('dialog[open]');
+   await feedback(/^blocked$/);
    assert(await page.locator('#send').isDisabled());
+   assert(await page.isVisible('#notice .open'));
+   await click(1);
+   await feedback(/发送结果未确认/);
+   await page.click('#dismissFeedback');
+   await feedback(/^$/);
+   assert.equal(await page.inputValue('#input'),'uncertain');
    assert.equal(sends,3);
    assert.equal(opens,3);
    assert.deepEqual(errors,[]);
-   console.log('PASS: cached switch, pending bubbles, repeated echoes, failed send and failed switch');
+   console.log('PASS: manual dialogs, inline errors, copy feedback, multi-image picker and paste, removal, limits, drafts, repeated picture, video, cached switch, echoes and failures');
  }finally{await browser.close()}
 })().catch(err=>{console.error(err);process.exitCode=1});

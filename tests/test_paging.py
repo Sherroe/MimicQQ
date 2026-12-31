@@ -60,6 +60,60 @@ class Paging(unittest.TestCase):
         self.assertEqual(self.texts(),list('1234566'))
         self.assertEqual(self.b.payload,14)
 
+    def test_partial_names_and_rebuilt_picture_in_overlapping_pages(self):
+        # Three partial views and three full ones used to accumulate 71 rows.
+        def page(first,last,short,photo):
+            rows=[]
+            for n in range(first,last+1):
+                sender=f'user{n}'+('' if n==short else ' full')
+                stamp='12:34' if n==3 else ''
+                text='' if n==8 else f'line {n}'
+                row=dict(text=text,stamp=stamp,badge='member',sender=sender,mine=False,
+                         raw=stamp+sender+(text or '[图片]'))
+                if n==8:
+                    row.update(rowId='row'+photo,pictures=[photo],parts=[0])
+                rows.append(row)
+            return rows
+
+        saved=[]
+        for first,last,short,photo in [(3,13,0,'a'),(3,11,8,'b'),(3,11,0,'b'),
+                                      (1,14,0,'b'),(1,14,8,'b'),(1,14,3,'b')]:
+            saved,fresh=bridge.merge_messages(saved,page(first,last,short,photo),True)
+        self.assertEqual(len(saved),14)
+        self.assertEqual([m.raw for m in saved],[r['raw'] for r in page(1,14,3,'b')])
+        self.assertEqual(saved[7].pictures,('b',))
+        original=[m.id for m in saved]
+        saved,fresh=bridge.merge_messages(saved,page(1,15,8,'c'),False)
+        self.assertEqual(len(saved),15)
+        self.assertEqual([m.display['text'] for m in fresh],['line 15'])
+        self.assertEqual(saved[2].id,original[2])
+        self.assertNotEqual(saved[7].id,original[7])
+        self.assertEqual(saved[7].raw,page(8,8,8,'c')[0]['raw'])
+
+    def test_similar_senders_and_genuine_repeats(self):
+        def line(name,body='ok',row=''):
+            return dict(raw=name+' '+body,sender=name,text=body,mine=False,
+                        badge='',stamp='',rowId=row)
+        a,b=line('A'),line('Alex')
+        saved,_=bridge.merge_messages([], [a],False)
+        saved,_=bridge.merge_messages(saved,[b],False)
+        self.assertEqual(len(saved),2)
+        saved,_=bridge.merge_messages([], [line('A',row='1'),line('A',row='2')],False)
+        saved,fresh=bridge.merge_messages(saved,[line('A',row='2'),line('A',row='3')],False)
+        self.assertEqual([m.row_id for m in saved],['1','2','3'])
+        self.assertEqual(len(fresh),1)
+        # Same live row, longer name, no surrounding text available.
+        before=saved[-1].id
+        saved,fresh=bridge.merge_messages(saved,[line('Alex',row='3')],False)
+        self.assertEqual(saved[-1].id,before)
+        self.assertEqual(saved[-1].raw,'Alex ok')
+        self.assertFalse(fresh)
+        self.assertEqual(len(saved),3)
+        # A different sender with the same body is not a partial nickname.
+        saved,_=bridge.merge_messages([], [line('A','x'),a,line('A','y')],False)
+        saved,_=bridge.merge_messages(saved,[line('A','x'),line('B'),line('A','y')],False)
+        self.assertEqual(len(saved),6)
+
     def test_cached_contact_open_and_recheck(self):
         self.request()
         self.request('contacts')
@@ -73,6 +127,28 @@ class Paging(unittest.TestCase):
         result=self.client.request(dict(op='open',id=target))
         self.assertTrue(result['ok'])
         self.assertEqual(self.calls[-1][1]['position'],100)
+
+    def test_preview_updates_in_place_and_repeated_placeholders_survive(self):
+        def line(row_id,body="[未识别消息]",preview=True):
+            return dict(raw=body,text=body,stamp="",sender="",badge="",mine=False,
+                        rowId=row_id,preview=preview)
+        rows=[line("a","[语音]"),line("b"),line("c")]
+        saved,_=bridge.merge_messages([],rows,False)
+        ids=[m.id for m in saved]
+        rows[1]=line("b","[文件] example.txt")
+        rows[2]=line("c","loaded",False)
+        saved,new=bridge.merge_messages(saved,rows,False)
+        self.assertEqual([m.id for m in saved],ids)
+        self.assertFalse(new)
+        self.assertEqual(saved[1].display["text"],"[文件] example.txt")
+        self.assertNotIn("preview",saved[2].display)
+        saved,_=bridge.merge_messages([], [line("a")],False)
+        saved,new=bridge.merge_messages(saved,[line("b")],False)
+        self.assertEqual([m.row_id for m in saved],["a","b"])
+        self.assertEqual(len(new),1)
+        saved,new=bridge.merge_messages(saved,[line("a"),line("b")],False)
+        self.assertEqual(len(saved),2)
+        self.assertFalse(new)
 
     @patch('bridge.PER_CHAT',4)
     def test_directional_eviction(self):

@@ -28,18 +28,25 @@
     <button id="bottom" data-i="arrow" title="回到底部" hidden></button>
     <div id="notice" role="status"></div>
     <form id="composer">
+      <div id="attachment" aria-label="待发送附件" hidden></div>
+      <input type="file" id="imagePicker" accept=".png,.jpg,.jpeg,.gif,.bmp,.webp" multiple hidden>
+      <input type="file" id="filePicker" hidden>
       <textarea rows="1" id="input" placeholder="发送消息" aria-label="消息内容"></textarea>
       <div class="bar">
         <button type="button" id="plus" data-i="plus" title="常用回复"></button>
         <button type="button" id="emoji" data-i="smile" title="表情"></button>
+        <button type="button" id="addImage" data-i="image" title="添加图片"></button>
+        <button type="button" id="addFile" data-i="file" title="添加文件"></button>
         <div class="space"></div><small id="count"></small>
         <button id="send" data-i="arrow" title="发送消息" disabled></button>
       </div>
     </form>
-    <div id="hint">仅支持单行纯文本，最多 200 字。发送前请核对会话。</div>
+    <div id="feedback">
+      <span id="feedbackText" role="status"></span>
+      <button id="dismissFeedback" data-i="x" title="关闭提示" hidden></button>
+    </div>
   </footer>
 </main>
 <div id="pop" hidden></div>
 <dialog><div class="dialoghead"><strong id="heading"></strong><button id="close" data-i="x" title="关闭"></button></div><div id="content"></div></dialog>
-<div id="toast" role="status" hidden></div>
 </body></html>

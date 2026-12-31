@@ -148,6 +148,12 @@ public static class NativeQQ {
   } finally { SetThreadDpiAwarenessContext(old); }
  }
  public static bool MediaClick(IntPtr main,IntPtr renderer,IntPtr origin,int x,int y,bool video){
+  return MessageClick(main,renderer,origin,x,y,false,video);
+ }
+ public static bool ContextClick(IntPtr main,IntPtr renderer,IntPtr origin,int x,int y){
+  return MessageClick(main,renderer,origin,x,y,true,false);
+ }
+ static bool MessageClick(IntPtr main,IntPtr renderer,IntPtr origin,int x,int y,bool context,bool video){
   // UIA reports physical screen pixels, even for a parked window. Never move the cursor.
   IntPtr old=SetThreadDpiAwarenessContext(PerMonitorV2);
   if(old==IntPtr.Zero)return false;
@@ -157,6 +163,7 @@ public static class NativeQQ {
       !ScreenToClient(renderer,ref p) || !GetClientRect(renderer,out bounds) ||
       p.x<=0 || p.y<=0 || p.x>=bounds.right || p.y>=bounds.bottom || Front()!=origin)return false;
    IntPtr pos=new IntPtr((p.y<<16)|p.x);
+   if(context)return PostMessageW(renderer,0x204,new IntPtr(2),pos) && PostMessageW(renderer,0x205,IntPtr.Zero,pos);
    // The video preview has a central play/download control. Never click it twice.
    if(video)return PostMessageW(renderer,0x201,new IntPtr(1),pos) && PostMessageW(renderer,0x202,IntPtr.Zero,pos);
    // One double-click, using the second down event Windows would deliver for this class.
@@ -292,7 +299,7 @@ function Get-RecentUnread($info,$walker){
  if($wrapper.Current.Name -cmatch '^\s*([0-9]{1,9})\s*条未读(消息)?\s*$'){return [int]$Matches[1]}
  return -1
 }
-function Get-MessageRows($tree,$itemId=''){
+function Get-MessageRows($tree,$itemId='',[switch]$withItemId){
  # Raw view returns list wrappers followed by their message descendants.
  # Keep the wrapper only when it has no standard message node.
  $pending=$null
@@ -301,10 +308,12 @@ function Get-MessageRows($tree,$itemId=''){
    if($node.Cached.ClassName -cmatch '^ml-item( |$)'){
      if($pending){$pending}
      $include=!$itemId -or $node.Cached.AutomationId -ceq $itemId
-     $pending=if($include){$node}
+     if(!$include){$pending=$null;continue}
+     # Keep the cached message ID for history, without querying every parent.
+     $pending=if($withItemId){@{node=$node;itemId=$node.Cached.AutomationId}}else{$node}
    }elseif($include -and $node.Cached.ClassName -cmatch '^message( |$)'){
+     if($withItemId){@{node=$node;itemId=$pending.itemId}}else{$node}
      $pending=$null
-     $node
    }
  }
  if($pending){$pending}
@@ -342,21 +351,56 @@ function Join-MessageText($values){
  }
  return $result.ToString()
 }
+function Join-MessageBadges($labels){
+ # A tag can expose its name both on the group and on one or more text
+ # children. Keep a level and any distinct titles, in display order.
+ $level=''
+ $prefix=''
+ $titles=@()
+ foreach($label in $labels){
+   $value=([string]$label).Trim()
+   if(!$value){continue}
+   # QQ can split the LV prefix, number and title into three Text nodes.
+   if($value -match '^LV\.?$'){$prefix=$value;continue}
+   if($prefix -and $value -match '^\d+$'){$value=$prefix+$value}
+   $prefix=''
+   if($value -match '^(LV\.?\s*\d+)(?:\s+|$)(.*)$'){
+     $level=$Matches[1]
+     $value=$Matches[2].Trim()
+   }
+   if($value -and $value -cnotin $titles){$titles+=$value}
+ }
+ return (($level+' '+($titles -join ' ')).Trim())
+}
 function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewWalker,$row=$null,$targets=$null){
  $area='text'
  $fields=@{stamp=@();badge=@();sender=@();text=@()}
  $pictures=@()
  $videos=@()
  $parts=@()
+ $afterQuote=$null
+ $quoteCount=0
  $avatars=@()
+ $headerNames=@()
  $kinds=@()
  $descriptions=@()
  # Only the first wrapper and content container count, ignoring nested quotes.
  $outerSelf=$contentSelf=$null
- $outerContainer=$null
+ $outerContainer=$row
+ $inWrapper=$false
  $raw=foreach($node in $nodes){
    $classes=$node.Cached.ClassName -csplit '\s+'
-   if($null -eq $outerSelf -and $classes -ccontains 'message-container'){
+   # The flattened list includes all descendants of reply-element. The
+   # next sibling starts the actual reply, with or without a mention.
+   if($afterQuote){
+     try{
+       if($afterQuote -eq $node){$quoteCount=$parts.Count;$afterQuote=$null}
+     }catch{$afterQuote=$null}
+   }elseif(!$parts.Count -and $classes -ccontains 'reply-element'){
+     try{$afterQuote=$walker.GetNextSibling($node)}catch{} # Keep the full line if UIA changed.
+   }
+   $outer=$null -eq $outerSelf -and $classes -ccontains 'message-container'
+   if($outer){
      $outerContainer=$node
      $outerSelf=$classes -ccontains 'message-container--self'
    }
@@ -365,19 +409,29 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
    }
    if($area -ne 'body'){
      if($classes -ccontains 'message__timestamp'){$area='stamp'}
-     elseif($classes -ccontains 'message-container'){$area='header'}
-     elseif($classes -ccontains 'msg-content-container'){$area='body'}
+     elseif($outer){$area='header';$inWrapper=$false}
+     elseif($classes -ccontains 'msg-content-container' -or $classes -ccontains 'message-container'){$area='body'}
+     elseif($classes -ccontains 'message-content__wrapper'){$inWrapper=$true}
    }
-   # file-message on the outer container emits [文件] before the sender.
-   # After a label, accept only an avatar directly under that same container.
-   if($area -eq 'header' -and $classes -ccontains 'avatar-span'){
-     if(!$parts.Count){$avatars+=$node}
-     elseif($parts.Count -eq 1 -and $outerContainer.Cached.ClassName -cmatch '(^| )file-message( |$)'){
-       try {
-         if($outerContainer.Equals($walker.GetParent($node))){$avatars+=$node}
-       } catch {} # A stale avatar must not discard the message.
+   # The outer container can emit a type label before its avatar. Metadata
+   # belongs to the header regardless of how many labels are in the body.
+   if($classes -ccontains 'avatar-span'){
+     if($area -eq 'header' -and !$inWrapper){$avatars+=$node}
+     elseif($outerContainer){
+       # A late avatar is safe only when directly owned by this message.
+       try{if($outerContainer.Equals($walker.GetParent($node))){$avatars+=$node}}catch{}
      }
      continue
+   }
+   if($area -eq 'header' -and $node.Cached.ControlType -ne [Windows.Automation.ControlType]::Text){
+     if($classes -ccontains 'user-name'){
+       if($node.Cached.Name){$headerNames+=$node.Cached.Name}
+       continue
+     }
+     if($classes -ccontains 'group-member-label' -or $classes -ccontains 'q-tag'){
+       if($node.Cached.Name){$fields.badge+=$node.Cached.Name}
+       continue
+     }
    }
    # QQNT may only expose the cover and transfer mask in FindAll. Both
    # belong to the same video wrapper in the raw accessibility tree.
@@ -389,6 +443,7 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
      if($parent.Current.ClassName -cmatch '(^| )(video-element|msg-preview--video)( |$)'){$video=$parent}
    }
    if($video){
+     $area='body'
      $id=$video.GetRuntimeId() -join ','
      if($videos -cnotcontains $id){
        $parts+=@{video=$videos.Count}
@@ -399,6 +454,7 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
      continue
    }
    if($classes -ccontains 'pic-element'){
+     $area='body'
      $parts+=$pictures.Count
      $pictures+=($node.GetRuntimeId() -join ',')
      if($targets){$targets.picture+=$node}
@@ -419,6 +475,9 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
      $descriptions+=$node.Cached.Name
    }
    if($kind){
+     # Compact cards and replies may omit msg-content-container. Their own
+     # user-name and avatar nodes must never identify the outer sender.
+     if(!$outer){$area='body'}
      if($kind -eq '表情' -or $kind -notin $kinds){
        $label="[$kind]"
        $kinds+=$kind
@@ -437,9 +496,12 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
    if($area -eq 'stamp'){$field='stamp'}
    elseif($area -eq 'header'){
      # The control view flattens member labels and nickname into sibling Text nodes.
-     $parent=$walker.GetParent($node)
-     if($parent.Current.ClassName -cmatch '(^| )user-name( |$)'){$field='sender'}
-     elseif($parent.Current.ClassName -cmatch '(^| )(group-member-label|q-tag)( |$)'){$field='badge'}
+     $metadata=$node.Cached.ClassName
+     if($metadata -cnotmatch '(^| )(user-name|group-member-label|q-tag)( |$)'){
+       $metadata=$walker.GetParent($node).Current.ClassName
+     }
+     if($metadata -cmatch '(^| )user-name( |$)'){$field='sender'}
+     elseif($metadata -cmatch '(^| )(group-member-label|q-tag)( |$)'){$field='badge'}
    }
    $fields[$field]+=$value
    if($field -eq 'text'){$parts+=$value}
@@ -463,10 +525,17 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
    $raw=if($raw){@($raw)+$text}else{$text}
  }
  $record=@{raw=(Join-MessageText $raw);text=$text;stamp=($fields.stamp -join ' ');
-          badge=($fields.badge -join ' ');sender=($fields.sender -join '');
+          badge=(Join-MessageBadges $fields.badge);sender=($fields.sender -join '');
           mine=($outerSelf -or $contentSelf)}
  if($kinds.Count -or $descriptions.Count){$record.preview=$true}
- if(($videos.Count -or $record.preview) -and !$record.mine -and !$record.sender -and $avatars.Count -eq 1){
+ if($quoteCount -gt 0 -and $quoteCount -lt $parts.Count){
+   $record.quoteCount=$quoteCount
+   $record.parts=$parts
+ }
+ if([string]::IsNullOrWhiteSpace($record.sender)){
+   $record.sender=if($headerNames.Count -eq 1){$headerNames[0].Trim()}else{''}
+ }
+ if(!$record.mine -and !$record.sender -and $avatars.Count -eq 1){
    $name=([string]$avatars[0].Cached.Name).Trim()
    if($name -and $name -notmatch '^(头像|用户头像|avatar)$'){$record.sender=$name}
  }
@@ -487,9 +556,12 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
  if($videos.Count){$record.videos=$videos}
  return $record
 }
-function Read-MessageRow($row){
+function Read-MessageRow($row,$itemId=''){
  try {
-   return Get-MessageRow (Get-Nodes $row $messageCache) -row $row
+   $record=Get-MessageRow (Get-Nodes $row $messageCache) -row $row
+   # Media uses the directly verified parent ID for thumbnail lookup.
+   if(!$record.pictures -and !$record.videos -and $itemId -cmatch '^[0-9]{15,22}$'){$record.itemId=$itemId}
+   return $record
  } catch {
    # A single stale UIA subtree must not discard the whole page. Media
    # actions deliberately use Get-MessageRow directly and fail closed.
@@ -666,7 +738,7 @@ function Invoke-QQPaste($paste,$editor,$h,$r,[bool]$replace){
 function Close-QQPaste($paste){
  if($paste){try{$paste.Dispose()}catch{throw 'Check QQ and clipboard'}}
 }
-function Paste-QQText($editor,$h,$r,[string]$text,$title,$paste,$req=$null,$draftId=$null,[bool]$replace=$false){
+function Paste-QQText($editor,$h,$r,[string]$text,$title,$paste,$req=$null,$draftId=$null,[bool]$replace=$false,$reply=$null){
  # Never type a Return key into QQ. Its meaning depends on QQ's send shortcut.
  Assert-QQFocus $editor $h $r
  try{$paste.SetText($text)}catch{throw 'Clipboard unavailable'}
@@ -674,15 +746,22 @@ function Paste-QQText($editor,$h,$r,[string]$text,$title,$paste,$req=$null,$draf
  if($req){
    if($replace){throw 'Attachment draft changed'}
    if((Get-AttachmentDraft $editor $req) -cne $draftId){throw 'Attachment draft changed'}
- }elseif(!$replace -and !(Test-QQEditorEmpty $editor)){throw 'Chat or draft changed'}
+ }elseif($reply){Assert-ReplyDraft $editor $reply}
+ elseif(!$replace -and !(Test-QQEditorEmpty $editor)){throw 'Chat or draft changed'}
  Invoke-QQPaste $paste $editor $h $r $replace
 }
-function Write-QQDraft($editor,$h,$r,[string]$text,$title,[bool]$replace=$false){
+function Write-QQDraft($editor,$h,$r,[string]$text,$title,[bool]$replace=$false,$reply=$null){
  $paste=$null
+ $expected=$text
+ if($reply){
+   if($replace -or (Title) -cne $title){throw 'Reply mismatch'}
+   Assert-ReplyDraft $editor $reply
+   $expected=$reply.prefix+$text
+ }
  try{
    if($replace -or $text.Contains("`n")){
      $paste=New-AttachmentPaste
-     Paste-QQText $editor $h $r $text $title $paste -replace $replace
+     Paste-QQText $editor $h $r $text $title $paste -replace $replace -reply $reply
      # An identical old draft can match before QQ consumes the queued paste.
      if($replace){Start-Sleep -Milliseconds 120}
    }else{Write-QQCharacters $editor $h $r $text}
@@ -690,19 +769,19 @@ function Write-QQDraft($editor,$h,$r,[string]$text,$title,[bool]$replace=$false)
    $wait=[Diagnostics.Stopwatch]::StartNew()
    do {
      Assert-QQFocus $editor $h $r
-     $draft=Draft $editor $text
+     $draft=Draft $editor $expected
      if($paste){
        if(!$paste.Unchanged){throw 'Check QQ and clipboard'}
        if((Title) -cne $title){throw 'Chat or draft changed'}
      }
-     if($text.Equals($draft,[StringComparison]::Ordinal)){return}
+     if($expected.Equals($draft,[StringComparison]::Ordinal)){return}
      if($paste){
        # Ctrl+V replaces a whole document asynchronously. UIA may still
        # expose the empty paragraph's LF or a partially rebuilt set of lines.
        # Only reread here. Submit-QQDraft checks the full text again.
        Start-Sleep -Milliseconds 25
      }else{
-       if(!$text.StartsWith($draft,[StringComparison]::Ordinal)){break}
+       if(!$expected.StartsWith($draft,[StringComparison]::Ordinal)){break}
        Start-Sleep -Milliseconds 5
      }
    } while($wait.ElapsedMilliseconds -lt $limit)
@@ -729,8 +808,12 @@ function Get-QQSendAction($win,$title){
  if($target -cne $title){throw 'QQ chat title changed'}
  return $invoke
 }
-function Submit-QQDraft($win,$editor,$h,$r,$title,$text,[bool]$replace=$false){
+function Submit-QQDraft($win,$editor,$h,$r,$title,$text,[bool]$replace=$false,$reply=$null){
  $invoke=Get-QQSendAction $win $title
+ if($reply){
+   Assert-ReplyDraft $editor $reply $text
+   $text=$reply.prefix+$text
+ }
  if($replace -and @(Get-DraftMediaIds $editor).Count){throw 'QQ draft changed. Check manually.'}
  if(!$text.Equals((Draft $editor $text),[StringComparison]::Ordinal)){throw 'QQ draft changed. Check manually.'}
  Assert-QQFocus $editor $h $r
@@ -927,6 +1010,142 @@ function Get-MediaPoint($image,$viewport){
  if($x -gt $v.Left+2 -and $x -lt $v.Right-2 -and $y -gt $v.Top+2 -and $y -lt $v.Bottom-2){
    return @{x=$x;y=$y}
  }
+}
+function Get-ReplyTarget($win,$req,$h){
+ $tree=Get-View $win $false
+ Confirm-Target $req $h (Title $tree) @(Read-Contacts $tree)
+ if($req.itemId -cnotmatch '^[0-9]{15,22}$'){throw 'Reply expired'}
+ $rows=@(Get-MessageRows $tree $req.itemId)
+ if($rows.Count -ne 1){throw 'Reply expired'}
+ $nodes=Get-Nodes $rows[0] $messageCache
+ $record=Get-MessageRow $nodes
+ if($record.mine -ne $req.mine -or !$record.text.Equals($req.body,[StringComparison]::Ordinal) -or
+    (ConvertTo-Json -Compress -InputObject $record.parts) -cne (ConvertTo-Json -Compress -InputObject $req.parts)){
+   throw 'Reply expired'
+ }
+ $bubble=One $nodes 'msg-content-container'
+ $avatar=One $nodes 'avatar-span'
+ $body=$record.text
+ if($record.pictures -or $record.videos){
+   $body=(@(foreach($p in $record.parts){
+     if($p -is [string]){$p}elseif($p -is [Collections.IDictionary]){'[视频]'}else{'[图片]'}
+   }) -join '')
+ }
+ if(!$body){throw 'Reply expired'}
+ return @{bubble=$bubble;point=(Get-MediaPoint $bubble (Get-MediaViewport $bubble));
+          author=$avatar.Cached.Name;sender=$record.sender;body=$body}
+}
+function Get-ReplyMenu($win){
+ $menus=@(foreach($node in (Get-Nodes $win $classCache)){
+   if($node.Cached.ClassName -cmatch '(^| )aio-right-click-menu( |$)'){$node}
+ })
+ if($menus.Count -gt 1){throw 'Reply unavailable'}
+ if($menus.Count){return $menus[0]}
+}
+function Get-ReplyAction($menu){
+ $items=@(foreach($item in (Get-Nodes $menu $messageCache)){
+   if($item.Cached.ClassName -cmatch '(^| )q-context-menu-item( |$)' -and
+      $item.Cached.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and
+      $item.Cached.Name -cin @('引用','回复')){$item}
+ })
+ if($items.Count -ne 1 -or !$items[0].Current.IsEnabled){throw 'Reply unavailable'}
+ return $items[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+}
+function Read-ReplyText($node){
+ # QQ hides some quoted Text descendants from the default control view.
+ return (@(foreach($child in (Get-Nodes $node $messageCache)){
+   if($child.Cached.ControlType -eq [Windows.Automation.ControlType]::Text){$child.Cached.Name}
+ }) -join '')
+}
+function Get-ReplyDraft($editor,$target){
+ $nodes=Get-Nodes $editor $messageCache
+ $wrapper=One $nodes 'editor-el__reply-wrapper'
+ $name=One $nodes 'editor-el__reply--name'
+ $content=One $nodes 'mixed-container'
+ $heading=Read-ReplyText $name
+ if($heading -notmatch '^(.+)[:：]$'){throw 'Reply mismatch'}
+ $author=$Matches[1]
+ if((!$author.Equals($target.author) -and !$author.Equals($target.sender)) -or
+    !(Read-ReplyText $content).Equals($target.body,[StringComparison]::Ordinal)){throw 'Reply mismatch'}
+ # Group replies can insert a real mention after the quoted message.
+ $prefix=$heading+"`n"+$target.body+"`n"
+ $mention=''
+ if($nodes.Cached.ClassName -cmatch '(^| )editor-el__at( |$)'){
+   $at=One $nodes 'editor-el__at'
+   if(!(Read-ReplyText $at).Equals('@'+$author,[StringComparison]::Ordinal)){throw 'Reply mismatch'}
+   $mention=$at.GetRuntimeId() -join ','
+   $prefix+='@'+$author+' '
+ }
+ $reply=@{prefix=$prefix;id=($wrapper.GetRuntimeId() -join ',');mention=$mention}
+ Assert-ReplyDraft $editor $reply
+ return $reply
+}
+function Assert-ReplyDraft($editor,$reply,[string]$text=''){
+ try{
+   $nodes=Get-Nodes $editor $classCache
+   $wrapper=One $nodes 'editor-el__reply-wrapper'
+   if(($wrapper.GetRuntimeId() -join ',') -cne $reply.id){throw 'Reply mismatch'}
+   if($reply.mention){
+     $at=One $nodes 'editor-el__at'
+     if(($at.GetRuntimeId() -join ',') -cne $reply.mention){throw 'Reply mismatch'}
+   }elseif($nodes.Cached.ClassName -cmatch '(^| )editor-el__at( |$)'){throw 'Reply mismatch'}
+   $expected=$reply.prefix+$text
+   if($expected.Equals((Draft $editor $expected),[StringComparison]::Ordinal)){return}
+ }catch{} # A stale or missing native control must block submission too.
+ throw 'Reply mismatch'
+}
+function Start-QQReply($win,$req,$h,$r,$origin,$ownerId,$editor){
+ if(!(Test-QQEditorEmpty $editor)){throw 'Reply draft exists'}
+ try{
+   $target=Get-ReplyTarget $win $req $h
+   if(!$target.point){
+     Assert-Origin $origin $ownerId
+     $target.bubble.GetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+     Start-Sleep -Milliseconds 150
+     $target=Get-ReplyTarget $win $req $h
+   }
+   $pt=$target.point
+   if(!$pt){throw 'Reply expired'}
+   if(Get-ReplyMenu $win){throw 'Reply unavailable'}
+   Start-Sleep -Milliseconds 45
+   $target=Get-ReplyTarget $win $req $h
+   if(!$target.point -or $pt.x -ne $target.point.x -or $pt.y -ne $target.point.y){throw 'Reply expired'}
+ }catch{if($_.Exception.Message -eq 'Reply unavailable'){throw};throw 'Reply expired'}
+ Assert-Origin $origin $ownerId
+ if(!(Test-QQEditorEmpty $editor)){throw 'Reply draft exists'}
+ if(![NativeQQ]::ContextClick($h,$r,$origin,$pt.x,$pt.y)){throw 'Reply unavailable'}
+ try{
+   $timer=[Diagnostics.Stopwatch]::StartNew()
+   do{
+     Start-Sleep -Milliseconds 50
+     $menu=Get-ReplyMenu $win
+   }while(!$menu -and $timer.ElapsedMilliseconds -lt 1000)
+   if(!$menu){throw 'Reply unavailable'}
+   $action=Get-ReplyAction $menu
+   $now=Get-ReplyTarget $win $req $h
+   if(!$now.point -or $pt.x -ne $now.point.x -or $pt.y -ne $now.point.y -or
+      !(Test-QQEditorEmpty $editor)){throw 'Reply expired'}
+   Assert-Origin $origin $ownerId
+   $action.Invoke()
+ }catch{
+   try{
+     if($menu -and [NativeQQ]::Front() -eq $origin -and $menu.Current.IsEnabled){
+       [void][NativeQQ]::PostMessageW($r,256,[IntPtr]27,[IntPtr]1)
+       [void][NativeQQ]::PostMessageW($r,257,[IntPtr]27,[IntPtr]1)
+     }
+   }catch{} # The transient menu may already have closed.
+   throw 'Reply unavailable'
+ }
+ $timer.Restart()
+ do{
+   Start-Sleep -Milliseconds 45
+   if([NativeQQ]::Front() -notin @($origin,$h,$r) -or (Title) -cne $req.title){break}
+   try{
+     Assert-QQFocus $editor $h $r
+     return Get-ReplyDraft $editor $target
+   }catch{} # Wait for the quote and mention. Never invoke a second time.
+ }while($timer.ElapsedMilliseconds -lt 1500)
+ throw 'Reply mismatch'
 }
 function Get-ThumbnailTarget($req,$h,$tree){
  Confirm-Target $req $h (Title $tree) @(Read-Contacts $tree)
@@ -1436,12 +1655,13 @@ function Wait-QQAttachment($win,$req,$h,$renderer,$editor,$beforeId,$paste,$prog
 }
 function ProcessRequest($req){
  # DPI awareness is thread-local. Reapply before any UIA or window lookup.
- if(![NativeQQ]::UsePhysicalPixels() -and $req.op -in @('picture','video','thumbnail')){
+ if($req.op -eq 'reply' -and !$env:QQ_WEB_CAPTION){throw 'Reply unavailable'}
+ if(![NativeQQ]::UsePhysicalPixels() -and $req.op -in @('picture','video','thumbnail','reply')){
    throw 'Media DPI unavailable'
  }
  $preparation=[Diagnostics.Stopwatch]::StartNew()
  if($req.op -notin @('read','thumbnail')){$script:lastRead=$null}
- if($req.op -in @('send','attachment','focus-test','open','picture','video')){
+ if($req.op -in @('send','reply','attachment','focus-test','open','picture','video')){
    $origin=[NativeQQ]::Front()
    $ownerId=[NativeQQ]::Owner($origin)
    Assert-Origin $origin $ownerId
@@ -1457,8 +1677,8 @@ function ProcessRequest($req){
    if($process.ProcessName -ne 'QQ'){throw 'QQ window changed'}
    return @{hwnd=$h.ToInt64();pid=$process.Id;started=$process.StartTime.ToFileTimeUtc()}
  }
- if($req.op -in @('open','send','attachment','page','picture','video')){Wait-QQWindow $h}
- $action=$req.op -in @('open','send','attachment','focus-prepare','focus-test')
+ if($req.op -in @('open','send','reply','attachment','page','picture','video')){Wait-QQWindow $h}
+ $action=$req.op -in @('open','send','reply','attachment','focus-prepare','focus-test')
  $nodes=Get-View $win $action
  $liveHeader=One $nodes 'chat-header__contact-name'
  $title=Read-Header $liveHeader
@@ -1508,7 +1728,7 @@ function ProcessRequest($req){
    return Open-RecentChat $req $win $h $title $nodes $origin $ownerId
  }
  $poll=$req.op -eq 'read' -and $req.background
- $messageRows=@(Get-MessageRows $nodes)
+ if($req.op -in @('read','page')){$messageRows=@(Get-MessageRows $nodes -withItemId)}
  $unread=$null
  if($env:QQ_WEB_CAPTION -and $req.op -in @('read','page')){$unread=[Collections.Generic.List[int]]::new()}
  $rows=@(Read-Contacts $nodes $poll $unread)
@@ -1527,7 +1747,7 @@ function ProcessRequest($req){
    if($poll -and $stamp -and $last -and $last.age.ElapsedMilliseconds -lt 5000 -and
       $last.h -eq $h -and $last.title -ceq $title -and $last.stamp -ceq $stamp){
      $tail=$messageRows[-1]
-     $line=if($tail){Read-MessageRow $tail}
+     $line=if($tail){Read-MessageRow $tail.node $tail.itemId}
      if($line.raw -ceq $last.tail -and (Title) -ceq $title){
        # The thread can be unchanged while other contacts receive new messages.
        return @{unchanged=$true;session="$h";title=$title;rows=$rows;unread=$unread.ToArray()}
@@ -1538,7 +1758,7 @@ function ProcessRequest($req){
    $i=0
    $messages=@(foreach($n in $messageRows){
      if($poll -and ($i++ % 12) -eq 0){Poll-Checkpoint}
-     Read-MessageRow $n
+     Read-MessageRow $n.node $n.itemId
    })
    $rail=Get-ListScroll $nodes $true
    $thread=Get-ListScroll $nodes $false
@@ -1551,7 +1771,7 @@ function ProcessRequest($req){
             position=$rail.Current.VerticalScrollPercent;offset=$thread.Current.VerticalScrollPercent}
  }
  $probe=$req.op -in @('focus-prepare','focus-test')
- if(!$probe -and $req.op -notin @('send','attachment')){throw 'Unsupported operation'}
+ if(!$probe -and $req.op -notin @('send','reply','attachment')){throw 'Unsupported operation'}
  Confirm-Target $req $h $title $rows
  $r=[NativeQQ]::Renderer($h)
  if([NativeQQ]::IsIconic($h)){throw 'QQ still minimized'}
@@ -1566,14 +1786,20 @@ function ProcessRequest($req){
  $prepareMs=$preparation.ElapsedMilliseconds
  $stage='focus'
  $clock=[Diagnostics.Stopwatch]::StartNew()
+ $reply=$null
  try {
-   $editor.SetFocus()
+   if($req.op -eq 'reply'){
+     $stage='reply'
+     $reply=Start-QQReply $win $req $h $r $origin $ownerId $editor
+     if(!$reply.id){throw 'Reply mismatch'}
+     $clock.Restart()
+   }else{$editor.SetFocus()}
    while(!$editor.Current.HasKeyboardFocus -or $editor.Current.ClassName -notmatch 'ProseMirror-focused'){
      if($clock.ElapsedMilliseconds -ge 500 -or [NativeQQ]::Front() -notin @($origin,$h,$r)){throw 'QQ focus unavailable'}
      Start-Sleep -Milliseconds 5
    }
    if((Title) -cne $title){throw 'Chat or draft changed'}
-   $replace=Test-QQReplacement $editor $req.op
+   $replace=if($reply){$false}else{Test-QQReplacement $editor $req.op}
    Assert-QQFocus $editor $h $r
    if($probe){return @{test='QQ focused; no input or send'}}
    if($req.op -eq 'attachment'){
@@ -1585,9 +1811,9 @@ function ProcessRequest($req){
      }
    }
    $stage='input'
-   Write-QQDraft $editor $h $r $req.text $title $replace
+   Write-QQDraft $editor $h $r $req.text $title $replace $reply
    $stage='submit'
-   Submit-QQDraft $win $editor $h $r $title $req.text $replace
+   Submit-QQDraft $win $editor $h $r $title $req.text $replace $reply
    $stage='cleared'
  } finally {
    try {

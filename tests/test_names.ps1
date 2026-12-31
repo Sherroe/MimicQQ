@@ -233,7 +233,7 @@ if((Get-MessageRow @($fileOuter,$fileBody,$nested,$fileVideo)).sender){throw 'Ne
 if((Get-MessageRow @($groupRow[2],$avatar,$cover)).sender){throw 'Self avatar used as sender'}
 if((Get-MessageRow @($others,$avatar,$avatar,$cover)).sender){throw 'Ambiguous avatars'}
 if((Get-MessageRow @($others,$groupRow[7],$avatar,$cover)).sender){throw 'Nested avatar used as sender'}
-if((Get-MessageRow @($others,$avatar,$first)).sender){throw 'Non-video header changed'}
+if((Get-MessageRow @($others,$avatar,$first)).sender -cne '头像昵称'){throw 'Picture sender missing'}
 $avatar.Cached.Name='头像'
 if((Get-MessageRow @($others,$avatar,$cover)).sender){throw 'Generic avatar label used as sender'}
 'PASS: compact video sender, explicit metadata, self and ambiguous avatar guards'
@@ -255,6 +255,55 @@ $action=New-TestNode ([Windows.Automation.ControlType]::Button) 'Do not copy' 'a
 $named=Get-MessageRow @($groupRow[7],$custom,$action)
 if(!$named.preview -or $named.text -cne 'Readable detail' -or $named.raw -cne $named.text){throw 'Custom content'}
 $avatar.Cached.Name='member'
+$cardAvatar=New-TestNode $group 'group member' 'avatar-span'
+$levelGroup=New-TestNode $group 'LV.12' 'group-member-label'
+$titleGroup=New-TestNode $group 'Admin' 'q-tag q-tag--blue'
+foreach($class in @($messageKinds.Keys)+@('future-element')){
+ # The type may be on the message container itself, before its avatar.
+ $outer=New-TestNode $group '' "message-container message-container--others $class"
+ $cardAvatar.Parent=$outer
+ $parsed=Get-MessageRow @($outer,$cardAvatar,$fileBody)
+ if($parsed.sender -cne 'group member' -or $parsed.raw.Contains('group member')){
+   throw "Wrong outer sender for $class"
+ }
+ $full=Get-MessageRow @($outer,$cardAvatar,$titleGroup,$levelGroup,$groupRow[4],$groupRow[5],$fileBody)
+ if($full.sender -cne 'A' -or $full.badge -cne 'LV.12 Admin' -or $full.text -cne $parsed.text){
+   throw "Lost or duplicated level/title for $class"
+ }
+}
+$combined=New-TestNode $group 'LV.12 Admin' 'group-member-label q-tag'
+$prefix=New-TestNode $text 'LV.' ''
+$digits=New-TestNode $text '12' ''
+$prefix.ParentClass=$digits.ParentClass='group-member-label q-tag'
+$splitTags=Get-MessageRow @($others,$cardAvatar,$groupRow[4],$prefix,$digits,$groupRow[5],$first)
+if($splitTags.badge -cne 'LV.12 Admin' -or $splitTags.sender -cne 'A'){throw 'Split level and title'}
+$onlyTitle=Get-MessageRow @($others,$cardAvatar,$prefix,$groupRow[4],$first)
+if($onlyTitle.badge -cne 'Admin'){throw 'Incomplete level became a title'}
+foreach($media in @($first,$preview)){
+ $full=Get-MessageRow @($others,$combined,$groupRow[3],$groupRow[4],$groupRow[5],$media)
+ if($full.badge -cne 'LV.12 Admin' -or $full.sender -cne 'A'){throw 'Media header tags'}
+}
+$card=New-TestNode $group 'Mini app' 'mini-program-element'
+$cardAvatar.Parent=$others
+$innerAvatar=New-TestNode $group 'card avatar' 'avatar-span'
+$innerAvatar.Parent=$card
+$cardTitle=New-TestNode $text 'Mini app' ''
+$innerName=New-TestNode $text 'quoted name' ''
+$innerName.ParentClass='user-name'
+$parsed=Get-MessageRow @($others,$cardAvatar,$card,$innerAvatar,$innerName,$combined,$cardTitle)
+if($parsed.sender -cne 'group member' -or $parsed.badge -or $parsed.text -cnotlike '*Mini app*'){
+ throw 'Card content replaced sender'
+}
+if((Get-MessageRow @($others,$card,$innerAvatar,$innerName)).sender){throw 'Nested name used as sender'}
+$explicit=New-TestNode $group 'explicit name' 'user-name no-copy'
+if((Get-MessageRow @($others,$cardAvatar,$explicit,$card)).sender -cne 'explicit name'){
+ throw 'Accessible header name missing'
+}
+if((Get-MessageRow @($others,$cardAvatar,$groupRow[3],$groupRow[5],$card)).sender -cne 'A'){
+ throw 'Card avatar replaced explicit text'
+}
+if((Get-MessageRow @($others,$cardAvatar,$fileName)).sender -cne 'group member'){throw 'Text sender missing'}
+'PASS: level, title and sender across all outer message types, media and nested card guards'
 $headerOnly=Get-MessageRow @($others,$avatar,$groupRow[3],$groupRow[5])
 if($headerOnly.sender -cne 'A' -or $headerOnly.badge -cne 'LV.12' -or
    $headerOnly.text -cne '[未识别消息]'){throw 'Header-only row'}
@@ -287,10 +336,37 @@ $reply=New-TestNode $group '' 'reply-element no-copy'
 $face=New-TestNode $group '' 'face-element'
 $parsed=Get-MessageRow @($reply,$first,$fileName,$face,$face)
 if(($parsed.parts -join '|') -cne '[引用]|0|example.txt|[表情]|[表情]'){throw 'Mixed control ordering'}
+$quotedAuthor=New-TestNode $text 'Alice' ''
+$quotedText=New-TestNode $text 'Hi @Bob' ''
+$mention=New-TestNode $group '' 'text-element--at'
+$mentionText=New-TestNode $text '@Alice' ''
+$answer=New-TestNode $text 'Thanks' ''
+$reply.Next=$mention
+$parsed=Get-MessageRow @($others,$reply,$quotedAuthor,$quotedText,$mention,$mentionText,$answer)
+if($parsed.quoteCount -ne 3 -or ($parsed.parts -join '|') -cne '[引用]|Alice|Hi @Bob|@Alice|Thanks' -or
+   $parsed.text -cne '[引用] Alice Hi @Bob @Alice Thanks'){throw 'Reply and mention boundary'}
+$reply.Next=$answer
+$plain=Get-MessageRow @($others,$reply,$quotedAuthor,$quotedText,$answer)
+if($plain.quoteCount -ne 3 -or $plain.parts[3] -cne 'Thanks'){throw 'Reply without mention'}
+$reply.Next=$second
+$mixedReply=Get-MessageRow @($others,$reply,$quotedAuthor,$first,$second,$answer)
+if($mixedReply.quoteCount -ne 3 -or $mixedReply.parts[3] -ne 1 -or
+   ($mixedReply.pictures -join '|') -cne '42,1|42,2'){throw 'Media indices across quote'}
+$unresolved=Get-MessageRow @($others,$reply,$quotedText,$answer)
+if($unresolved.quoteCount -or $unresolved.text -cne '[引用] Hi @Bob Thanks'){throw 'Stale quote lost content'}
+if((Get-MessageRow @((New-TestNode $text '[引用] literal @text' ''))).quoteCount){throw 'Split literal quote'}
+'PASS: native quote boundary, optional mention, media ordering and stale fallback'
 $wrapper=New-TestNode $group '' 'ml-item'
 $extra=New-TestNode $group '' 'ml-item'
 $selected=@(Get-MessageRows @($wrapper,$message,$extra))
 if($selected.Count -ne 2 -or $selected[0] -ne $message -or $selected[1] -ne $extra){throw 'Wrapper count'}
+$selected=@(Get-MessageRows @($item,$message,$message,$extra) -withItemId)
+if($selected.Count -ne 3 -or $selected[0].node -ne $message -or $selected[0].itemId -cne $item.Cached.AutomationId -or
+   $selected[1].itemId -or $selected[2].node -ne $extra){throw 'Wrapper identity leaked between messages'}
+$children=@($others,$cardAvatar,$card)
+$identified=Read-MessageRow $selected[0].node $selected[0].itemId
+if($identified.itemId -cne $item.Cached.AutomationId -or $identified.badge -or
+   (Read-MessageRow $message 'invalid').itemId){throw 'Card history identity or unexpected badge'}
 function Get-Nodes {throw 'Simulated stale UIA row'}
 $failed=Read-MessageRow $message
 if(!$failed.preview -or $failed.rowId -ne '42,3' -or !$failed.text){throw 'Lost unreadable row'}

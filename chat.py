@@ -60,6 +60,10 @@ def attachment_problem(exc):
     return "附件请求中断，结果未确认。请核对 QQ 输入框和记录，避免重复发送。"
 
 SEND_ERRORS = {
+    "Reply expired": "原消息不在 QQ 当前页或内容已变化，未发送。请重新加载后选择回复。",
+    "Reply unavailable": "未找到 QQ 的引用菜单，未发送。请检查这条消息是否支持引用。",
+    "Reply mismatch": "未能核对 QQ 的引用和正文，未点击发送。请按 Ctrl+Alt+Q 检查草稿。",
+    "Reply draft exists": "QQ 输入框已有草稿，请先在 QQ 中处理后再回复。",
     "Send button unavailable": "未能确认 QQ 发送按钮可用，未点击发送。请核对 QQ 草稿。",
     "QQ renderer unavailable": "无法定位 QQ 输入窗口，尚未输入或发送。请检查官方 QQ 后再试。",
     "Lost focus. Check QQ draft before continuing.": "QQ 输入框在提交前失去焦点，未点击发送。请按 Ctrl+Alt+Q 核对草稿。",
@@ -141,7 +145,7 @@ class Client:
                     messages=[dict(id=m.id, **m.display) for m in messages])
 
     def request(self, data):
-        priority = data.get("op") in ("open","send","picture","video")
+        priority = data.get("op") in ("open","send","reply","picture","video")
         if priority:
             self.interactive.set()
         try:
@@ -220,9 +224,14 @@ class Client:
                 if b.current != key:
                     return dict(ok=False, state=state, problem=state["error"] or OPEN_ERRORS["Open timeout"])
                 return dict(ok=True, state=state)
-            elif action == "send":
+            elif action in ("send","reply"):
                 try:
-                    b.send_text(key, data["text"], multiline=True)
+                    if action=="reply":
+                        if type(data.get("message")) is not int:
+                            raise ValueError
+                        b.send_text(key, data["text"], multiline=True, reply_to=data["message"])
+                    else:
+                        b.send_text(key, data["text"], multiline=True)
                 except RuntimeError as exc:
                     reason = str(exc)
                     if reason == "QQ still minimized":

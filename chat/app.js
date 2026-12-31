@@ -11,6 +11,7 @@ const paths = {
  arrow:'M12 20V4m-7 7 7-7 7 7',plus:'M4 12h16M12 4v16',
  smile:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M8 14q4 5 8 0M9 9h.2M15 9h.2',
  copy:'M9 8h10q2 0 2 2v9q0 2-2 2H9q-2 0-2-2v-9q0-2 2-2M16 5q0-2-2-2H5q-2 0-2 2v9q0 2 1 2',
+ reply:'M10 5 3 11l7 6v-4c6 0 9 2 11 6-1-8-5-10-11-10Z',
  x:'M6 6l12 12M18 6 6 18',moon:'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z',
  check:'M4 12l5 5 11-11', info:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 11v6M12 7v.3'
 };
@@ -275,9 +276,26 @@ watchEdges($('chats'),'previous','contacts');
 watchEdges(scrollBox,'older','newer');
 function editable(){return !busy&&!problem&&current===selected&&!!chat()}
 const attachments=new Map();
+const replies=new Map();
+const textReplyOnly='引用回复暂时只支持发送文字，请先移除附件或取消回复。';
+function chooseReply(m,body){
+ if(!editable())return;
+ if(attachments.has(selected))return briefError(textReplyOnly);
+ briefError();
+ const author=m.sender||(m.mine?'我':'');
+ replies.set(selected,{id:m.id,label:'回复'+(author?' '+author:'')+' · '+body});
+ resize();input.focus();
+}
+$('cancelReply').append(icon('x'));
+$('cancelReply').onclick=()=>{
+ if(busy)return;
+ replies.delete(selected);
+ briefError();resize();input.focus();
+};
 const imageName=/\.(png|jpe?g|gif|bmp|webp)$/i;
 function attach(id,files,kind){
  if(busy||id==null||id!==selected||!files.length)return;
+ if(replies.has(id))return briefError(textReplyOnly);
  const previous=attachments.get(id)||[];
  if(previous.length+files.length>20)return briefError('一次最多添加 20 张图片。');
  const added=Array.from(files,file=>({file,kind:kind||(imageName.test(file.name)?'image':'file'),
@@ -312,7 +330,7 @@ let shownAttachments;
 function showAttachment(items){
  const list=$('attachment');
  list.hidden=!items;
- $('send').title=items?(input.value?'一起发送附件和文字':'发送附件'):'发送消息';
+ $('send').title=items?(input.value?'一起发送附件和文字':'发送附件'):replies.has(selected)?'发送回复':'发送消息';
  $('send').setAttribute('aria-label',$('send').title);
  if(shownAttachments!==items){
    shownAttachments=items;
@@ -339,6 +357,11 @@ function showAttachment(items){
 }
 function resize(){
  const item=attachments.get(selected);
+ const reply=replies.get(selected);
+ $('replyPreview').hidden=!reply;
+ $('replyLabel').textContent=reply?.label||'';
+ $('cancelReply').disabled=busy;
+ $('addImage').disabled=$('addFile').disabled=input.disabled||!!reply;
  showAttachment(item);
  input.style.height='auto';input.style.height=input.scrollHeight+'px';
  const n=[...input.value].length;
@@ -435,10 +458,20 @@ function message(m){
  }
  if(m.parts){
    const body=node('div','','body');
-   for(const part of m.parts){
-     if(body.lastChild&&!body.lastChild.textContent.endsWith('\n')&&
-        !(typeof part==='string'&&part.startsWith('\n')))body.append(' ');
-     if(typeof part==='string'){body.append(part);continue}
+   const split=Number.isInteger(m.quoteCount)&&m.quoteCount>0&&m.quoteCount<m.parts.length;
+   let line=body;
+   if(split){
+     line=node('div','','quote');
+     body.append(line);
+   }
+   for(const [i,part] of m.parts.entries()){
+     if(split&&i===m.quoteCount){
+       line=node('div','','replyText');
+       body.append(line);
+     }
+     if(line.lastChild&&!line.lastChild.textContent.endsWith('\n')&&
+        !(typeof part==='string'&&part.startsWith('\n')))line.append(' ');
+     if(typeof part==='string'){line.append(part);continue}
      const video=typeof part==='object'&&Number.isInteger(part?.video);
      const kind=video?'video':'picture',index=video?part.video:part;
      if(!Number.isInteger(index)||index<0)continue;
@@ -449,13 +482,23 @@ function message(m){
        if(e.pointerType==='mouse'&&!e.buttons)schedulePreview(media,kind,m.id,index);
      };
      media.onpointerleave=hidePreview;
-     body.append(media);
+     line.append(media);
    }
    el.append(body);
  }else if(m.text)el.append(node('div',m.text,'body'));
- if(m.text){
-   const b=button('',()=>copy(m.text,b),'copy');b.title='复制正文';b.className='copy';
-   el.append(b);
+ if(m.id!=null){
+   const actions=node('div','','messageActions');
+   if(m.text){
+     const b=button('',()=>copy(m.text,b),'copy');b.title='复制正文';b.className='copy';
+     b.setAttribute('aria-label',b.title);actions.append(b);
+   }
+   const body=el.querySelector('.body');
+   if(body&&!(m.preview&&/^\[(系统提示|消息暂时无法读取|未识别消息)\]/.test(m.text))){
+     const reply=button('',()=>chooseReply(m,(body.querySelector('.replyText')||body).textContent),'reply');
+     reply.className='reply';reply.title='回复';reply.setAttribute('aria-label','回复');
+     actions.append(reply);
+   }
+   if(actions.childElementCount)el.append(actions);
  }
  if(m.status)el.append(node('small',m.status,'delivery'));
  return m.stamp?[node('div',m.stamp,'stamp'),el]:[el];
@@ -499,7 +542,9 @@ function render(){
    open.className='open';notice.append(open);
  }
  input.disabled=!c||busy;
- for(const id of ['plus','emoji','addImage','addFile'])$(id).disabled=input.disabled;
+ const canReply=editable();
+ for(const b of document.querySelectorAll('.messageActions .reply'))b.disabled=!canReply;
+ for(const id of ['plus','emoji'])$(id).disabled=input.disabled;
  input.placeholder=!c?'等待选择会话':'给 '+c.name+' 发送消息';
  updateFeedback();
  resize();
@@ -552,13 +597,15 @@ async function runAction(op){
  const id=selected,send=op==='send';
  if(send&&current!==id)return;
  const items=send&&attachments.get(id);
+ const reply=send&&replies.get(id);
+ if(items&&reply)return briefError(textReplyOnly);
  if(send)sendProblems.delete(id);
  briefError();
  // Ignore snapshots requested before this action.
  revision++;polling=false;busy=true;
  let state,entry,reload=true;
- // Text has an optimistic bubble. Keep attachments visible until confirmed.
- if(send&&!items){
+ // Only plain text has an optimistic bubble. QQ renders the native quote.
+ if(send&&!items&&!reply){
    const rows=cache.get(id)||[];
    entry={chat:id,mine:true,text:input.value,status:'发送中…',started:Date.now(),
           after:Math.max(0,...rows.map(m=>m.id))};
@@ -569,7 +616,8 @@ async function runAction(op){
  render();
  if(entry)toBottom();
  try{
-   const result=items?await uploadAttachments(id,items):await api(entry?{op,id,text:entry.text}:{op,id});
+   const result=reply?await api({op:'reply',id,message:reply.id,text:input.value}):
+     items?await uploadAttachments(id,items):await api(entry?{op,id,text:entry.text}:{op,id});
    if(result.minimized)return;
    state=result.state;
    reload=!state||result.refresh;
@@ -581,7 +629,8 @@ async function runAction(op){
    if(!result.ok)throw Error();
    if(send)drafts.delete(id);
    if(entry)entry.status='等待 QQ 同步';
-   if(items){
+   if(items||reply){
+     replies.delete(id);
      attachments.delete(id);
      input.value='';
      toBottom();

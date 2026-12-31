@@ -1,5 +1,5 @@
 """Shared QQ desktop bridge and local OneBot v11 adapter."""
-import hashlib, itertools, json, os, secrets, subprocess, sys, threading, time
+import hashlib, itertools, json, os, re, secrets, subprocess, sys, threading, time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,15 +66,19 @@ def matching_rows(previous, records, shared):
             continue
         same_media=message.same_media(row)
         if message.raw==row["raw"] and same_media:
+            # Avatar labels are display metadata and do not appear in raw.
+            # Equal bodies from different people are not a history overlap.
+            if not same_row and old["sender"] and row["sender"] and old["sender"]!=row["sender"]:
+                return False
             if preview and row_id and message.row_id:
                 # Two identical labels alone cannot identify different files, etc.
                 required=max(required,1)
             elif not preview and not message.pictures and not message.videos:
                 anchors.add(message.raw)
             continue
-        # Opening QQKit can change the sender label without changing the image.
-        if (same_row and (message.pictures or message.videos) and same_media and old["mine"]==row["mine"]
-                and old["parts"]==row["parts"]):
+        # An explicit nickname can replace the avatar label on a live row.
+        if (same_row and same_media and old["mine"]==row["mine"]
+                and old.get("parts")==row.get("parts")):
             continue
         if (old["mine"]!=row["mine"] or old["badge"]!=row["badge"]
                 or old["stamp"] and row["stamp"] and old["stamp"]!=row["stamp"]):
@@ -88,6 +92,18 @@ def matching_rows(previous, records, shared):
             # missing timestamp needs two distinct unchanged text messages.
             required=max(required,1 if message.raw==row["raw"] else 2)
     return len(anchors)>=required
+
+
+def merge_badge(previous, current):
+    """QQ can publish the level and the title in separate reads of one header."""
+    if not current or not previous or current==previous:
+        return current or previous
+    def split(label):
+        level=re.match(r"^LV\.?\s*\d+(?=\s|$)",label,re.I)
+        return (level[0],label[level.end():].strip()) if level else ("",label)
+    old_level,old_title=split(previous)
+    level,title=split(current)
+    return f"{level or old_level} {title or old_title}".strip()
 
 
 def merge_messages(previous, records, older, page_offset=None):
@@ -120,24 +136,35 @@ def merge_messages(previous, records, older, page_offset=None):
             display["preview"]=True
         if 0<=i<len(previous):
             prior=previous[i]
-            changed=not prior.same_media(row)
-            if (prior.item_id and prior.item_id==row.get("itemId") and prior.display["mine"]==row["mine"]
-                    and prior.display.get("parts")==row.get("parts")):
-                changed=False
+            header=prior.display
+            same_item=prior.item_id and prior.item_id==row.get("itemId")
+            same_row=prior.row_id and prior.row_id==row.get("rowId")
+            same_parts=header["mine"]==row["mine"] and header.get("parts")==row.get("parts")
+            changed=not prior.same_media(row) and not (same_item and same_parts)
+            # History overlap alone does not identify an author's header.
+            if ((same_item or same_row) and same_parts and not changed and header["text"]==row["text"]
+                    and not (header["stamp"] and row["stamp"] and header["stamp"]!=row["stamp"])
+                    and not (header["sender"] and row["sender"] and header["sender"]!=row["sender"])):
+                display["sender"]=row["sender"] or header["sender"]
+                display["badge"]=merge_badge(header["badge"],row["badge"])
             msg=Message(next(ids) if changed else prior.id,prior.time,row["raw"],display,0)
         else:
             msg=Message(next(ids),int(time.time()),row["raw"],display,0)
             if i>=len(previous): fresh.append(msg)
         msg.row_id=row.get("rowId","")
-        msg.size=len(msg.row_id)+len(msg.raw.encode())+sum(len(t.encode()) for t in display.values() if isinstance(t,str))
+        msg.item_id=row.get("itemId","")
+        msg.size=len(msg.row_id)+len(msg.item_id)+len(msg.raw.encode())
+        msg.size+=sum(len(t.encode()) for t in display.values() if isinstance(t,str))
         if row.get("pictures") or row.get("videos"):
             msg.pictures=tuple(row.get("pictures",()))
-            msg.item_id=row.get("itemId","")
             msg.page_offset=page_offset
-            msg.size+=len(msg.item_id)
             msg.videos=tuple(row.get("videos",()))
+            msg.size+=sum(map(len,msg.pictures+msg.videos))
+        if row.get("parts"):
             display["parts"]=row["parts"]
-            msg.size+=sum(map(len,msg.pictures+msg.videos))+len(json.dumps(display["parts"]))
+            msg.size+=len(json.dumps(display["parts"]))
+            if row.get("quoteCount"):
+                display["quoteCount"]=row["quoteCount"]
         merged.append(msg)
     merged.extend(previous[max(0,start+len(new)):])
     return merged,fresh
@@ -391,13 +418,24 @@ class Bridge:
             return self.worker(op="attachment", title=self.names[key], session=self.session,
                                kind=kind, path=str(path), source=source, text=text, **batch)
 
-    def send_text(self, key, text, *, multiline=False):
+    def send_text(self, key, text, *, multiline=False, reply_to=None):
         with self.lock:
             if key is None or key != self.current:
                 raise ValueError("Open the matching chat in QQ first")
             text = chat_text(text)
             if not text.strip() or (not multiline and "\n" in text):
                 raise ValueError("Invalid message text")
+            if reply_to is not None:
+                # Only the local history supplies QQ IDs and expected content.
+                msg=next((m for m in self.history.get(key,()) if m.id==reply_to),None)
+                if (not multiline or type(reply_to) is not int or not msg
+                        or not re.fullmatch(r"[0-9]{15,22}",msg.item_id)):
+                    raise RuntimeError("Reply expired")
+                source=msg.display
+                self.worker(op="reply",title=self.names[key],session=self.session,text=text,
+                            itemId=msg.item_id,mine=source["mine"],body=source["text"],
+                            parts=source.get("parts"))
+                return
             self.worker(op="send",title=self.names[key],session=self.session,text=text)
 
     def call(self,a,p):

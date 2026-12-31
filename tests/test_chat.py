@@ -142,6 +142,37 @@ class Tests(unittest.TestCase):
         refreshed = self.client.request(dict(op="state"))["messages"][0]
         self.assertEqual(refreshed, dict(first, mine=False))
 
+    def test_received_quote_keeps_parts_without_media(self):
+        parts=["[引用]","Alice","Hi @Bob","@Alice","Thanks"]
+        row=dict(self.fake.row(" ".join(parts)),rowId="r",preview=True,parts=parts,quoteCount=3)
+        self.fake.messages=[row]
+        msg,=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(msg["parts"][:msg["quoteCount"]],parts[:3])
+        self.assertEqual(msg["parts"][msg["quoteCount"]:],parts[3:])
+        self.assertEqual(msg["text"],row["text"])
+        self.assertEqual(self.bridge.history[uid("A")][0].raw,row["raw"])
+
+    def test_native_reply_never_falls_back_to_send(self):
+        self.fake.messages=[dict(self.fake.row("same"),rowId=str(i),itemId=str(10**17+i))
+                            for i in range(2)]+[self.fake.row("missing id")]
+        rows=self.client.request(dict(op="state"))["messages"]
+        self.assertNotIn("itemId",rows[1])
+        action=dict(op="reply",id=uid("A"),message=rows[1]["id"],text="ok\nthanks",itemId="forged")
+        with patch.object(self.bridge,"worker") as worker:
+            for override in (dict(message=-1),dict(message=rows[2]["id"])):
+                self.assertFalse(self.client.request(action|override)["ok"])
+            for override in (dict(message=None),dict(message=True),dict(id=uid("B")),dict(text=" ")):
+                with self.assertRaises(ValueError):
+                    self.client.request(action|override)
+            worker.assert_not_called()
+            self.assertTrue(self.client.request(action)["ok"])
+            worker.assert_called_once_with(op="reply",title="A",session="1",itemId=str(10**17+1),
+                                           body="same",mine=False,parts=None,text="ok\nthanks")
+            worker.side_effect=RuntimeError("Reply mismatch")
+            self.assertIn("引用",self.client.request(action)["problem"])
+            self.assertEqual(worker.call_count,2)
+            self.assertEqual(worker.call_args.kwargs["op"],"reply")
+
     def test_picture_targets_and_stale_requests(self):
         def picture(row, *ids):
             return dict(self.fake.row(""),raw="[图片]"*len(ids),rowId=row,

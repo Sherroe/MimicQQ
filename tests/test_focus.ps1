@@ -254,6 +254,57 @@ $editor.Current.ClassName='ProseMirror is-empty'
 if(Test-QQReplacement $editor 'send'){throw 'Unnecessary selection for an empty editor'}
 'PASS: text and multiline replace an existing draft once, changed chat prevents paste'
 
+& {
+ function Node($class,$name,$id){
+   $n=[pscustomobject]@{Cached=@{ClassName=$class;Name=$name;ControlType=[Windows.Automation.ControlType]::Text};Number=$id}
+   $n | Add-Member ScriptMethod GetRuntimeId {return @(42,$this.Number)}
+   return $n
+ }
+ $wrapper=Node 'editor-el__reply-wrapper' '' 1
+ $at=Node 'editor-el__at' '@Alice' 2
+ $quoteNodes=@($wrapper,$at,(Node 'editor-el__reply--name' 'Alice:' 3),(Node 'mixed-container' 'original' 4))
+ function Get-Nodes($window){
+   if($window -eq $editor){return ,$quoteNodes}
+   return ,@($window)
+ }
+ function One($tree,$cls){
+   if($cls -eq 'send-msg'){return $script:button}
+   $found=@($tree | Where-Object {$_.Cached.ClassName -eq $cls})
+   if($found.Count -ne 1){throw 'Reply mismatch'}
+   return $found[0]
+ }
+ $menuItem=Node 'q-context-menu-item q-context-menu-item--normal' ([string][char]0x5f15+[char]0x7528) 5
+ $menuItem.Cached.ControlType=[Windows.Automation.ControlType]::MenuItem
+ $menuItem | Add-Member NoteProperty Current @{IsEnabled=$true}
+ $menuItem | Add-Member ScriptMethod GetCurrentPattern {return 'invoke'}
+ if((Get-ReplyAction $menuItem) -ne 'invoke'){throw 'Missing quote action'}
+ $menuItem.Cached.Name='Delete'
+ Assert-Stopped {Get-ReplyAction $menuItem} 'Reply unavailable'
+ $target=@{author='Alice';sender='Alias';body='original'}
+ $prefix="Alice:`noriginal`n@Alice "
+ $script:clicked=0
+ foreach($body in @('test',"first`nsecond")){
+   [NativeQQ]::posted=$prefix
+   $reply=Get-ReplyDraft $editor $target
+   Assert-Stopped {Write-QQDraft $editor 2 3 $body $chat $true $reply} 'Reply mismatch'
+   Write-QQDraft $editor 2 3 $body $chat $false $reply
+   if(![NativeQQ]::posted.Equals($prefix+$body)){throw 'Quote overwritten'}
+   $submitReply={Submit-QQDraft 'window' $editor 2 3 $chat $body $false $reply}
+   foreach($control in @($wrapper,$at)){
+     $control.Number++
+     Assert-Stopped $submitReply 'Reply mismatch'
+     $control.Number--
+   }
+   & $submitReply
+ }
+ if($script:clicked -ne 2 -or [NativeQQ]::posted){throw 'Wrong reply submission count'}
+ [NativeQQ]::posted=$prefix
+ $target.body='different'
+ Assert-Stopped {Get-ReplyDraft $editor $target} 'Reply mismatch'
+ [NativeQQ]::posted=''
+}
+'PASS: native reply menu, author, quoted text, mention, append only, one submission'
+
 $env:QQ_WEB_CAPTION='mock'
 $script:header='current'
 $script:rowName='target'

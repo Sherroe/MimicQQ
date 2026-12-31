@@ -157,6 +157,63 @@ class Paging(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertEqual(self.calls[-1][1]['position'],100)
 
+    def test_sender_updates_only_on_the_same_live_message(self):
+        def line(identity, name, body="[小程序]", preview=True):
+            return dict(raw=body, text=body, stamp="", sender=name, badge="", mine=False,
+                        rowId=identity, preview=preview)
+        saved,_=bridge.merge_messages([], [line("1","Alice")], False)
+        original=saved[0].id
+        for incoming,expected in [("", "Alice"), ("Group name", "Group name")]:
+            saved,fresh=bridge.merge_messages(saved, [line("1", incoming)], False)
+            self.assertFalse(fresh)
+            self.assertEqual([(m.id,m.display["sender"]) for m in saved], [(original,expected)])
+        saved,_=bridge.merge_messages(saved, [line("1","","[文件]")], False)
+        self.assertEqual(saved[0].display["sender"],"")
+        saved,_=bridge.merge_messages([], [line("2","Alice","ok",False)], False)
+        updated=line("2","Group name","ok",False)
+        updated["raw"]="Group name ok"
+        saved,fresh=bridge.merge_messages(saved, [updated], False)
+        self.assertFalse(fresh)
+        self.assertEqual(saved[0].display["sender"],"Group name")
+        saved,_=bridge.merge_messages([], [line("3","Alice","ok",False)], False)
+        saved,_=bridge.merge_messages(saved, [line("4","Bob","ok",False)], False)
+        self.assertEqual([m.display["sender"] for m in saved],["Alice","Bob"])
+
+    def test_badges_only_come_from_the_same_message(self):
+        card=dict(raw="[小程序]",text="[小程序]",stamp="12:00",sender="Alice",mine=False,
+                  badge="LV.12",rowId="a",preview=True)
+        saved,_=bridge.merge_messages([], [card], False)
+        original=saved[0].id
+        for badge,expected in [("Admin","LV.12 Admin"), ("","LV.12 Admin"),
+                               ("LV.13","LV.13 Admin"), ("New title","LV.13 New title")]:
+            saved,fresh=bridge.merge_messages(saved,[dict(card,badge=badge)],False)
+            self.assertFalse(fresh)
+            self.assertEqual([(m.id,m.display["badge"]) for m in saved],[(original,expected)])
+        for conflict in [dict(sender="Bob"),dict(mine=True),dict(stamp="12:05"),
+                         dict(text="[文件]"),dict(rowId="b")]:
+            result,_=bridge.merge_messages(saved,[dict(card,badge="",**conflict)],False)
+            self.assertEqual(result[-1].display["badge"],"")
+        repeated=[dict(card,rowId=k) for k in ("a","b")]+[dict(card,rowId="c",badge="")]
+        rows,_=bridge.merge_messages([],repeated,False)
+        self.assertEqual([m.display["badge"] for m in rows],["LV.12","LV.12",""])
+
+    def test_rebuilt_header_requires_the_same_qq_message_id(self):
+        for media in [{},dict(pictures=["p"],parts=[0]),dict(videos=["v"],parts=[dict(video=0)])]:
+            card=dict(raw="LV.8 Admin",text="" if media else "[卡片]",stamp="",sender="Alice",
+                      mine=False,badge="LV.8 Admin",rowId="a",itemId="1234567890123456789",
+                      preview=not media,**media)
+            saved,_=bridge.merge_messages([], [card],False)
+            rebuilt=dict(card,raw="",rowId="b",badge="",sender="")
+            if media:
+                rebuilt["pictures" if "pictures" in media else "videos"]=["rebuilt"]
+            rows,fresh=bridge.merge_messages(saved,[rebuilt],False)
+            self.assertFalse(fresh)
+            self.assertEqual([(m.display["sender"],m.display["badge"]) for m in rows],
+                             [("Alice","LV.8 Admin")])
+            other=dict(rebuilt,rowId="a",itemId="1234567890123456790")
+            rows,_=bridge.merge_messages(saved,[other],False)
+            self.assertEqual(rows[-1].display["badge"],"")
+
     def test_preview_updates_in_place_and_repeated_placeholders_survive(self):
         def line(row_id,body="[未识别消息]",preview=True):
             return dict(raw=body,text=body,stamp="",sender="",badge="",mine=False,

@@ -28,6 +28,10 @@
     <button id="bottom" data-i="arrow" title="回到底部" hidden></button>
     <div id="notice" role="status"></div>
     <form id="composer">
+      <div id="replyPreview" hidden>
+        <span id="replyLabel"></span>
+        <button type="button" id="cancelReply" title="取消回复" aria-label="取消回复"></button>
+      </div>
       <div id="attachment" aria-label="待发送附件" hidden></div>
       <input type="file" id="imagePicker" accept=".png,.jpg,.jpeg,.gif,.bmp,.webp" multiple hidden>
       <input type="file" id="filePicker" hidden>

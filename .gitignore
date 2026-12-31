@@ -23,3 +23,7 @@ playwright-report/
 test-results/
 Thumbs.db
 Desktop.ini
+
+# Local release dependencies and verified artifacts
+/.build/
+/dist/

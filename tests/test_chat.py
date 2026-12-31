@@ -37,6 +37,22 @@ class Fake:
 
 
 class Tests(unittest.TestCase):
+    @patch.dict("os.environ", MIMICQQ_PORTABLE="1")
+    def test_portable_startup_errors(self):
+        with patch("chat.find_browser", return_value=None), patch("chat.Worker") as worker:
+            with self.assertRaises(SystemExit) as missing:
+                main([])
+            self.assertEqual(missing.exception.code, 23)
+            worker.assert_not_called()
+        for message, code in (("Open exactly one official QQ main window", 21), ("Worker stopped", 22)):
+            with patch("chat.find_browser", return_value=True), patch("chat.Worker") as worker, \
+                    patch("chat.launch") as launch_window, self.assertRaises(SystemExit) as stopped:
+                worker.return_value.side_effect = RuntimeError(message)
+                main([])
+            self.assertEqual(stopped.exception.code, code)
+            launch_window.assert_not_called()
+            worker.return_value.proc.terminate.assert_called_once()
+
     def test_chat_window_size(self):
         for available in ([True], [False, True]):
             with patch.object(Path, "is_file", side_effect=available), patch("chat.subprocess.Popen") as popen, \

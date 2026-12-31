@@ -481,20 +481,29 @@ def size_chat_window(caption):
              win.SWP_NOZORDER | win.SWP_NOACTIVATE)
 
 
+def find_browser():
+    for exe in ("Microsoft/Edge/Application/msedge.exe","Google/Chrome/Application/chrome.exe"):
+        for folder in ("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA"):
+            root=os.environ.get(folder)
+            if root and (Path(root)/exe).is_file():
+                return Path(root)/exe
+    return None
+
+
 def launch(url, caption):
-    for folder, exe in [("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),
-                        ("ProgramFiles", "Google/Chrome/Application/chrome.exe")]:
-        browser = Path(os.environ.get(folder, "")) / exe
-        if browser.is_file():
-            subprocess.Popen([str(browser), f"--window-size={CHAT_WIDTH},{CHAT_HEIGHT}", "--app=" + url])
-            threading.Thread(target=size_chat_window, args=(caption,), daemon=True).start()
-            return
+    browser=find_browser()
+    if browser:
+        subprocess.Popen([str(browser), f"--window-size={CHAT_WIDTH},{CHAT_HEIGHT}", "--app=" + url])
+        threading.Thread(target=size_chat_window, args=(caption,), daemon=True).start()
+        return
     if not webbrowser.open(url):
         raise RuntimeError("Browser unavailable")
 
 
 def main(argv=None):
     argparse.ArgumentParser().parse_args(argv)
+    if os.environ.get("MIMICQQ_PORTABLE")=="1" and not find_browser():
+        raise SystemExit(23)
     caption = f"{APP_NAME} {secrets.token_hex(5)}"
     worker = Worker(web_caption=caption)
     try:
@@ -518,6 +527,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
+        if os.environ.get("MIMICQQ_PORTABLE")=="1":
+            raise SystemExit(1)
         if sys.stderr is not None:
             raise
         import ctypes

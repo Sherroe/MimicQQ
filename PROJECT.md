@@ -45,6 +45,20 @@ MimicQQ 让用户在独立聊天窗口或工作软件中，使用自己的 QQ �
 
 虚拟账号 10001 和按显示名生成的会话 ID 仅用于协议兼容。群聊也列为好友，发送者和时间为临时映射。当前页重名项会被过滤，无法排除列表外重名。
 
+## Windows 便携版发布
+
+在 Windows x64 工程根目录运行以下命令。构建机需要 Python 3.11+、Windows PowerShell 5.1 和 .NET Framework 4.x 的 64 位 C# 编译器。
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
+~~~
+
+版本号取自 `bridge.py` 的 `APP_VERSION`。首次构建从 Python 官网和 PyPI 下载 Python 3.14.6 x64 嵌入包与 websockets 17.4，按固定 SHA-256 校验后缓存在 `.build/downloads/`。缓存齐全后可加 `-Offline`。脚本只复制列出的运行文件，在测试通过后生成 `dist/MimicQQ-v<版本>-win-x64.zip` 和 `.zip.sha256`。不会创建 Git 标签或上传。
+
+完整解压后，先登录官方 QQNT 并选中会话。双击 MimicQQ.exe 使用 Edge 或 Chrome 打开独立窗口，或运行 VSCode.exe 启动 OneBot 桥接。两个便携入口在同一 Windows 会话中互斥，重复启动独立窗口会尝试切回原窗口。源码版启动脚本未参与互斥，切换版本前应退出旧服务。异常退出后可运行 RestoreQQ.exe 恢复 QQ。使用说明和许可随包提供。
+
+构建时用内置 Python 跑模拟测试，再在带中文和空格的临时目录解压，移除 PATH 中的系统 Python。整包测试仅在临时副本替换 QQ 操作、窗口守护和浏览器入口，检查三个启动器、运行时隔离、PowerShell 与 C# 加载、守护进程通信和 HTTP 静态资源。真实 QQ、浏览器窗口激活、VS Code 插件及干净系统仍需人工验收。
+
 ## 开发计划
 
 | 优先级 | 方向 | 验收目标 |

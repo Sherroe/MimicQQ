@@ -6,6 +6,8 @@ from pathlib import Path
 from contextlib import contextmanager
 
 APP_NAME = "MimicQQ"
+APP_VERSION = "0.4.0"
+RESTORE_TOOL = "RestoreQQ.exe" if os.environ.get("MIMICQQ_PORTABLE") == "1" else "RestoreQQ.cmd"
 MAX_CHATS, PER_CHAT, MAX_MESSAGES, MAX_BYTES = 500, 500, 20_000, 50*1024*1024
 ids = itertools.count(int(time.time()))
 def uid(name):
@@ -141,11 +143,12 @@ class AttachmentError(RuntimeError):
 
 class Worker:
     def __init__(self, *, web_caption=""):
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         self.proc = subprocess.Popen(
-            ["powershell.exe","-NoProfile","-NonInteractive","-Command",
+            [str(powershell),"-NoProfile","-NonInteractive","-Command",
              "& ([scriptblock]::Create([IO.File]::ReadAllText((Resolve-Path 'worker.ps1'))))"],
             cwd=Path(__file__).parent, env=dict(os.environ, QQ_WEB_CAPTION=web_caption),
-            creationflags=subprocess.CREATE_NO_WINDOW if web_caption else 0,
+            creationflags=subprocess.CREATE_NO_WINDOW if web_caption or sys.stderr is None else 0,
             stderr=subprocess.DEVNULL if sys.stderr is None else None,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf8")
     def __call__(self, interrupt=None, **request):
@@ -183,7 +186,10 @@ def window_guard(worker):
             threading.Thread(target=report,daemon=True).start()
             proc.stdin.write(json.dumps(target)+"\n")
             proc.stdin.flush()
-        except (OSError,RuntimeError):
+        except (OSError,RuntimeError) as exc:
+            if os.environ.get("MIMICQQ_PORTABLE")=="1":
+                # The launcher translates startup failures without exposing worker output.
+                raise SystemExit(21 if str(exc)=="Open exactly one official QQ main window" else 22)
             print("[Window] Could not start. Check QQ and restart the bridge.",file=sys.stderr)
         yield
     finally:
@@ -192,7 +198,7 @@ def window_guard(worker):
             except OSError: pass
             try: proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                print("[Window] Check QQ or run RestoreQQ.cmd.",file=sys.stderr)
+                print(f"[Window] Check QQ or run {RESTORE_TOOL}.",file=sys.stderr)
 
 class Bridge:
     def __init__(self, worker):
@@ -387,7 +393,7 @@ class Bridge:
     def call(self,a,p):
         if a=="get_login_info": return dict(user_id=10001,nickname=APP_NAME)
         if a=="get_status": return dict(online=bool(self.current),good=bool(self.current))
-        if a=="get_version_info": return dict(app_name=APP_NAME,app_version="0.2",protocol_version="v11")
+        if a=="get_version_info": return dict(app_name=APP_NAME,app_version=APP_VERSION,protocol_version="v11")
         if a=="get_group_list": return []
         if a=="get_friend_list":
             return [dict(user_id=k,nickname=n,remark=n) for k,n in self.names.items()]
@@ -477,7 +483,7 @@ if __name__=="__main__":
     try:
         with server(b,token,3101) as svc, window_guard(w):
             print("ws://127.0.0.1:3101   Token:",token)
-            print(APP_NAME, "0.2 | VS Code")
+            print(APP_NAME, APP_VERSION, "| VS Code")
             try:
                 b.sync()
                 print("Chats:",len(b.names),"Messages:",len(b.history[b.current]))

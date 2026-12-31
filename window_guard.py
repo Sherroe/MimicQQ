@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import threading
-from bridge import APP_NAME, Worker
+from bridge import APP_NAME, RESTORE_TOOL, Worker
 
 user = C.WinDLL("user32", use_last_error=True)
 HOTKEY = 1
@@ -214,7 +214,7 @@ class QQWindow:
 
 def guard(window, stop):
     if not register(None, HOTKEY, MOD_CTRL_ALT_NOREPEAT, ord("Q")):
-        print("Ctrl+Alt+Q unavailable. QQ left in place. Use RestoreQQ.cmd if needed.")
+        print(f"Ctrl+Alt+Q unavailable. QQ left in place. Use {RESTORE_TOOL} if needed.")
         return
     try:
         window.hide()
@@ -268,5 +268,5 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, ValueError):
-        print("Window management stopped. Check the QQ main window or run RestoreQQ.cmd.")
+        print(f"Window management stopped. Check the QQ main window or run {RESTORE_TOOL}.")
         sys.exit(1)

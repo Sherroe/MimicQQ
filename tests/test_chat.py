@@ -102,11 +102,27 @@ class Tests(unittest.TestCase):
         self.assertEqual(opened["state"]["current"], uid("B"))
         self.assertEqual(opened["state"]["messages"], [])
         self.assertEqual(self.client.request(dict(op="state"))["messages"][0]["text"], "<test>")
-        for text in ("", "a\nb", "x"*201, ["not text"]):
+        for text in ("", "\n \n", "a\tb", "a\0b", "\ufffc", "x"*199+"\nb", ["not text"]):
             with self.assertRaises(ValueError):
                 self.client.request(dict(send, text=text))
         self.client.request(send)
         self.assertEqual(self.fake.calls, ["open", "send"])
+        with patch.object(self.bridge, "worker") as worker:
+            self.client.request(dict(send, text="第一行\r\n\r\n  第二行 🙂"))
+            worker.assert_called_once_with(op="send", session="1", title="B", text="第一行\n\n  第二行 🙂")
+            worker.side_effect = RuntimeError("Clipboard unavailable")
+            stopped = self.client.request(dict(send, text="first\nlast"))
+            self.assertFalse(stopped["ok"])
+            self.assertIn("尚未粘贴", stopped["problem"])
+            for reason in ("Incomplete or conflicting QQ draft. Check manually.",
+                           "Send button unavailable", "Lost focus. Check QQ draft before continuing."):
+                worker.side_effect = RuntimeError(reason)
+                stopped = self.client.request(dict(send, text="first\nlast"))
+                self.assertFalse(stopped["ok"])
+                self.assertIn("未点击发送", stopped["problem"])
+            worker.side_effect = RuntimeError("Delivery uncertain. Check QQ before retry.")
+            with self.assertRaises(RuntimeError):
+                self.client.request(send)
         self.fake.messages.append(self.fake.row("hello"))
         state = self.client.request(dict(op="state"))
         self.assertFalse(state["messages"][-1]["mine"])
@@ -408,7 +424,7 @@ class Tests(unittest.TestCase):
                     return upload("image.png","image",caption+data,**{
                         "Content-Type":"application/x-mimicqq-mixed","X-Source":"paste",
                         "X-Text-Bytes":str(len(caption) if length is None else length)})
-                for invalid in (b"",b"a\nb",b"x"*201,b"\xff",b"\x00","\ufffc".encode()):
+                for invalid in (b"",b"a\tb",b"x"*201,b"\xff",b"\x00","\ufffc".encode()):
                     self.assertFalse(mixed(invalid)[1]["ok"])
                 self.assertFalse(mixed(b"x",801)[1]["ok"])
                 self.assertFalse(upload("file.txt",**{"X-Text-Bytes":"1"})[1]["ok"])
@@ -435,7 +451,7 @@ class Tests(unittest.TestCase):
                     self.assertEqual(path.name,name)
                     self.assertEqual(path.read_bytes(),data)
                     worker.assert_called_with(op="attachment", session="1", title="A", path=str(path), kind=kind, source=source, text="")
-                caption=" 图文 🙂 + 100% "
+                caption=" 图文 🙂\n\n + 100% "
                 for note in ("",caption):
                     self.assertTrue(batch([["截图.png",1],["截图.png",2]],caption=note)[1]["ok"])
                     args=worker.call_args.kwargs
@@ -444,7 +460,7 @@ class Tests(unittest.TestCase):
                     self.assertEqual([p.read_bytes() for p in files],[b"1",b"23"])
                     self.assertEqual(args["text"],note)
                     self.assertEqual(args["source"],"paste")
-                self.assertTrue(mixed(caption.encode())[1]["ok"])
+                self.assertTrue(mixed(caption.replace("\n","\r\n").encode())[1]["ok"])
                 path=Path(worker.call_args.kwargs["path"])
                 self.assertEqual(path.read_bytes(),data)
                 worker.assert_called_with(op="attachment",session="1",title="A",kind="image",

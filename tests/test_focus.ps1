@@ -2,7 +2,7 @@
 # ScriptBlock.Create has no PSScriptRoot when run from the console.
 $base=if($PSScriptRoot){$PSScriptRoot}elseif(Test-Path .\tests\test_focus.ps1){'.\tests'}else{'.'}
 $source=Get-Content -LiteralPath (Join-Path $base '..\worker.ps1') -Raw -Encoding UTF8
-Invoke-Expression $source.Substring($source.IndexOf('function Restore-Editor'),$source.IndexOf('function ProcessRequest')-$source.IndexOf('function Restore-Editor'))
+Invoke-Expression $source.Substring($source.IndexOf('function Draft'),$source.IndexOf('function ProcessRequest')-$source.IndexOf('function Draft'))
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
 Add-Type @"
 public class PictureThumbnail{
@@ -99,13 +99,45 @@ $button | Add-Member ScriptMethod GetCurrentPattern {param($pattern) return $thi
 $button | Add-Member ScriptMethod Invoke {
  $script:clicked++
  if($script:uncertain){throw 'invoke error'}
+ if($script:clearToBreak){
+   $script:range.Value="`n"
+   $script:editor.Current.ClassName='ProseMirror is-empty'
+   return
+ }
  [NativeQQ]::posted=''
 }
 function Get-Nodes($window){return 'snapshot'}
 function One($tree,$cls){return $script:button}
 function Title($tree){return $script:header}
+$range=[pscustomobject]@{Value="line one`r`n`r`n  two`r`n"}
+$range | Add-Member ScriptMethod GetText {return $this.Value}
+$editor | Add-Member ScriptMethod GetCurrentPattern {return @{DocumentRange=$script:range}}
+foreach($expected in @("line one`n`n  two","line one`n`n  two`n")){
+ if(!(Draft $editor $expected).Equals($expected)){throw 'Draft line endings changed'}
+}
+$range.Value="line one`r`n`r`n  two"
+if((Draft $editor $expected).Equals($expected)){throw 'Missing line break accepted'}
+# Reproduce the real QQNT empty editor through the original Draft reader.
+$script:clicked=0
+$script:header=$chat
+$script:clearToBreak=$true
+[NativeQQ]::active=2
+$editor.Current.ClassName='ProseMirror'
+$multi="line one`n`n  two"
+Submit-QQDraft 'window' $editor 2 3 $chat $multi
+$script:clearToBreak=$false
+if($script:clicked -ne 1 -or !(Test-QQDraftCleared $editor (Draft $editor $multi))){
+ throw 'QQ trailing break mistaken for remaining text'
+}
+foreach($value in @("`n`n"," `n","remaining`n",([string][char]0xfffc+"`n"))){
+ if(Test-QQDraftCleared $editor $value){throw 'Unexpected draft accepted as empty'}
+}
+$editor.Current.ClassName='ProseMirror'
+if(Test-QQDraftCleared $editor "`n"){throw 'Ignored a newline without the empty class'}
+'PASS: one multiline submission, confirmed empty placeholder, remaining content rejected'
 function Draft($e){
  if($script:pendingRead){$script:pendingRead=$false;return ''}
+ if([NativeQQ]::posted -and $script:pasteReads.Count){return $script:pasteReads.Dequeue()}
  return [NativeQQ]::posted
 }
 function Assert-Stopped($action,$pattern){
@@ -124,6 +156,9 @@ $submit={Submit-QQDraft 'window' $editor 2 3 $chat $message}
 $script:header='other'
 Assert-Stopped $submit '*chat*'
 $script:header=$chat
+$script:button.Current.IsEnabled=$false
+Assert-Stopped $submit '*button unavailable*'
+$script:button.Current.IsEnabled=$true
 [NativeQQ]::posted+='!'
 Assert-Stopped $submit '*draft changed*'
 [NativeQQ]::posted=$message
@@ -146,6 +181,78 @@ $script:uncertain=$true
 Assert-Stopped $submit '*uncertain*'
 if($script:clicked -ne 2){throw 'retried'}
 'PASS: fast input, draft checks, focus loss, no resend'
+
+# A multiline draft is a single plain-text paste regardless of QQ's Enter binding.
+function New-AttachmentPaste {
+ $stub=[pscustomobject]@{Unchanged=$true;Text=''}
+ $stub | Add-Member ScriptMethod SetText {param($value) $this.Text=$value}
+ $stub | Add-Member ScriptMethod Paste {
+   param($target,$replace)
+   if($target -ne 2){throw 'Wrong target'}
+   $script:textPastes++
+   if($replace){[NativeQQ]::posted=$this.Text}else{[NativeQQ]::posted+=$this.Text}
+   if($script:clipboardChanged){$this.Unchanged=$false}
+   if($script:flatten){[NativeQQ]::posted=$this.Text.Replace("`n",' ')}
+   return 'sent'
+ }
+ $stub | Add-Member ScriptMethod Dispose {$script:textRestores++}
+ return $stub
+}
+$script:uncertain=$false
+$script:clicked=$script:textPastes=$script:textRestores=0
+$editor.Current.ClassName='is-empty'
+[NativeQQ]::posted=''
+$message="first`n`n  last "+[char]::ConvertFromUtf32(0x1F642)
+$write={Write-QQDraft $editor 2 3 $message $chat}
+# The first snapshots after Ctrl+V need not be prefixes of the final text.
+$script:pasteReads=[Collections.Generic.Queue[string]]::new()
+$script:pasteReads.Enqueue("`n")
+$script:pasteReads.Enqueue("first`n  last ")
+& $write
+if($script:pasteReads.Count -or $script:clicked){throw 'Did not wait for the complete draft'}
+& $submit
+if($script:clicked -ne 1 -or [NativeQQ]::posted -or $script:textPastes -ne 1 -or $script:textRestores -ne 1){throw 'Multiline submit count'}
+$script:clipboardChanged=$true
+Assert-Stopped $write '*clipboard*'
+$script:clipboardChanged=$false
+[NativeQQ]::posted=''
+$script:flatten=$true
+Assert-Stopped $write '*conflicting*'
+$script:flatten=$false
+if($script:clicked -ne 1 -or $script:textPastes -ne 3 -or $script:textRestores -ne 3){throw 'Retried text or missed cleanup'}
+[NativeQQ]::posted=''
+& $write
+[NativeQQ]::posted+='!'
+Assert-Stopped $submit '*draft changed*'
+if($script:clicked -ne 1 -or $script:textPastes -ne 4 -or $script:textRestores -ne 4){throw 'Changed multiline draft submitted'}
+'PASS: transient non-prefix multiline drafts, final exact recheck, no second paste'
+Assert-Stopped {Write-QQCharacters $editor 2 3 $message} '*line break*'
+[NativeQQ]::posted=''
+'PASS: multiline text, one paste, exact draft, clipboard change, no Return keystroke'
+
+$editor.Current.ClassName='draft'
+$script:clicked=$script:textPastes=$script:textRestores=0
+$env:QQ_WEB_CAPTION=''
+Assert-Stopped {Test-QQReplacement $editor 'send'} '*Clear draft*'
+$env:QQ_WEB_CAPTION='mock'
+Assert-Stopped {Test-QQReplacement $editor 'focus-test'} '*Clear draft*'
+if(!(Test-QQReplacement $editor 'attachment')){throw 'Did not detect an attachment draft'}
+foreach($newText in @('new text',"new`ntext")){
+ [NativeQQ]::posted='old draft'
+ $replace=Test-QQReplacement $editor 'send'
+ Write-QQDraft $editor 2 3 $newText $chat $replace
+ if(![NativeQQ]::posted.Equals($newText)){throw 'Draft was appended instead of replaced'}
+ Submit-QQDraft 'window' $editor 2 3 $chat $newText $true
+}
+[NativeQQ]::posted='untouched'
+$script:header='elsewhere'
+Assert-Stopped {Write-QQDraft $editor 2 3 'new' $chat $true} '*Chat or draft changed*'
+$script:header=$chat
+if([NativeQQ]::posted -cne 'untouched' -or $script:textPastes -ne 2 -or $script:clicked -ne 2){throw 'Wrong replacement target'}
+[NativeQQ]::posted=''
+$editor.Current.ClassName='ProseMirror is-empty'
+if(Test-QQReplacement $editor 'send'){throw 'Unnecessary selection for an empty editor'}
+'PASS: text and multiline replace an existing draft once, changed chat prevents paste'
 
 $env:QQ_WEB_CAPTION='mock'
 $script:header='current'
@@ -368,9 +475,10 @@ function New-AttachmentPaste($req){
  if($script:busyClipboard){throw 'Clipboard unavailable'}
  $stub=[pscustomobject]@{Unchanged=(!$script:changed)}
  $stub | Add-Member ScriptMethod Paste {
-   param($handle)
+   param($handle,$replace)
    if($handle -ne 2){throw 'Wrong paste target'}
    $script:pasteCalls++
+   if($replace){$script:replacements++}
    if($script:interrupted){return $script:interrupted}
    $script:editor.Current.ClassName='draft'
    return 'sent'
@@ -399,6 +507,25 @@ if($script:picks -or $script:clicked -ne 2 -or $script:pasteCalls -ne 7 -or $scr
  throw 'Paste retried, fell back to picker, or missed cleanup'
 }
 'PASS: direct paste, single submission, clipboard interruption and cleanup without picker'
+
+$script:busyClipboard=$false
+$script:interrupted=$null
+$script:replacements=0
+$attachment.source='picker'
+$script:editor.Current.ClassName='draft'
+$replaceAttachment={Send-QQAttachment 'window' $attachment 2 3 $script:editor @{} $true}
+# QQ still exposes the old file after a paste: never submit it.
+Assert-Stopped $replaceAttachment '*Attachment draft changed*'
+if($script:clicked -ne 2 -or $script:picks -or $script:replacements -ne 1){throw 'Stale file submitted or picker opened'}
+function Get-Nodes($parent){
+ if($parent -eq 'window'){return 'snapshot'}
+ if($script:replacements -eq 1){return @()}
+ return $script:part
+}
+$result=& $replaceAttachment
+if(!$result.submitted -or $script:clicked -ne 3 -or $script:picks -or $script:replacements -ne 2){throw 'File did not replace draft'}
+$attachment.source='paste'
+'PASS: picked file replaces an existing draft by paste, stale file rejected'
 
 # Real QQNT paste shape: one inline group, a zero-width caret and a trailing break.
 function New-DraftNode($number,$parent,$type,$cls,$name){
@@ -515,6 +642,7 @@ $attachment.additional=@($script:part2,$script:part3)
 $script:note=$attachment.text
 function Reset-ImageBatch {
  $script:clicked=$script:pasteCalls=$script:restores=0
+ $script:textPastes=0
  $script:swapOrder=$script:interrupted=$false
  $script:loaded=@()
  [NativeQQ]::posted=''
@@ -523,14 +651,25 @@ function Reset-ImageBatch {
  $script:shape[1].Number=2
 }
 function New-AttachmentPaste($req){
- $stub=[pscustomobject]@{Unchanged=$true}
+ $stub=[pscustomobject]@{Unchanged=$true;Text=''}
+ $stub | Add-Member ScriptMethod SetText {param($value) $this.Text=$value}
  $stub | Add-Member ScriptMethod NextImage {
    param($path)
    $script:loaded+=$path
    if($script:interrupted){$this.Unchanged=$false}
  }
  $stub | Add-Member ScriptMethod Paste {
+   param($target,$replace)
    if(!$this.Unchanged){return 'clipboard'}
+   if($replace){
+     $script:replacements++
+     $script:shape[1].Number=77
+   }
+   if($this.Text){
+     $script:textPastes++
+     [NativeQQ]::posted=$this.Text
+     return 'sent'
+   }
    $script:pasteCalls++
    $script:editor.Current.ClassName='draft'
    if($script:pasteCalls -gt 1){
@@ -602,5 +741,29 @@ $result=& $submitAttachment
 if(!$result.submitted -or $script:clicked -ne 1 -or $script:pasteCalls -ne 2 -or
    $script:restores -ne 1 -or [NativeQQ]::posted -cne $attachment.text){throw 'Caption redraw failed'}
 'PASS: two images and text after UIA replaces the caret, no second paste or submit'
+
+Reset-ImageBatch
+$attachment.text=$script:note+"`n`n  last"
+$result=& $submitAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:pasteCalls -ne 2 -or
+   $script:textPastes -ne 1 -or $script:restores -ne 1){throw 'Multiline mixed submission'}
+$paragraphs=@((New-DraftNode 10 1 $label '' 'first'),(New-DraftNode 11 0 $group '' ''),
+ (New-DraftNode 12 11 $label 'ProseMirror-trailingBreak' "`n"),(New-DraftNode 13 0 $group '' ''),
+ (New-DraftNode 14 13 $label '' '  last'))
+$expected="first`n`n  last"
+Confirm-AttachmentText $paragraphs 0 '42,1' $expected $expected '42,0'
+$paragraphs[4].Cached.Name='last'
+Assert-Stopped {Confirm-AttachmentText $paragraphs 0 '42,1' $expected $expected '42,0'} '*mismatch*'
+'PASS: multiline caption, one paste after two images, paragraph boundaries and indentation'
+
+Reset-ImageBatch
+$script:editor.Current.ClassName='draft'
+$script:replacements=0
+$result=& $replaceAttachment
+if(!$result.submitted -or $script:clicked -ne 1 -or $script:replacements -ne 1 -or
+   $script:pasteCalls -ne 2 -or $script:textPastes -ne 1 -or $script:restores -ne 1){
+ throw 'Expected first image to replace, next image and caption to append'
+}
+'PASS: replace once for two images and a multiline caption, then submit once'
 
 

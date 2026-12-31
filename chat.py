@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from bridge import APP_NAME, AttachmentError, Bridge, MAX_CHATS, Worker, window_guard
+from bridge import APP_NAME, AttachmentError, Bridge, MAX_CHATS, Worker, chat_text, window_guard
 
 ROOT = Path(__file__).parent / "chat"
 CHAT_WIDTH, CHAT_HEIGHT = 1200, 800
@@ -31,12 +31,12 @@ ATTACHMENT_DRAFT_ERRORS = {
 }
 
 ATTACHMENT_ERRORS = {
+    "Next image unavailable": "后续图片未能粘贴，已停止。请按 Ctrl+Alt+Q 核对 QQ 输入框里已有的图片。",
+    "Attachment submitted separately": "QQ 可能已单独提交附件，已停止后续操作。请先核对聊天记录，避免重复发送。",
     "Mixed draft mismatch": "QQ 中的文字未完整匹配，未点击发送。请核对 QQ 草稿。",
     "Draft node retired": "QQ 正在重新加载图文草稿，未点击发送。请核对 QQ 草稿。",
     "Check QQ after attachment": "添加附件后 QQ 前台窗口或会话发生变化，已停止。请核对 QQ 草稿和聊天记录。",
     "Attachment target changed": "提交前 QQ 会话发生变化，未点击发送。",
-    "Attachment button unavailable": "未能确认 QQ 发送按钮可用，未点击发送。请核对 QQ 草稿。",
-    "Lost focus. Check QQ draft before continuing.": "QQ 输入框在提交前失去焦点，未点击发送。请按 Ctrl+Alt+Q 核对草稿。",
     "Attachment invoke uncertain": "已尝试点击 QQ 发送按钮，结果未确认。请先核对聊天记录，不要重复发送。",
     "Attachment not cleared": "已点击 QQ 发送按钮，未能确认输入框清空。请先核对聊天记录，不要重复发送。",
     "Attachment unconfirmed": "等待 QQ 加载附件超时，未点击发送。请按 Ctrl+Alt+Q 核对草稿和记录。",
@@ -46,9 +46,7 @@ def attachment_problem(exc):
     reason = str(exc)
     if reason in ATTACHMENT_DRAFT_ERRORS:
         return "QQ 输入框内容与本次草稿未能匹配，未点击发送。请按 Ctrl+Alt+Q 查看 QQ 草稿和记录，避免重复提交。"
-    if reason == "Attachment submitted separately":
-        return "QQ 可能已单独提交附件，已停止后续操作。请先核对聊天记录，避免重复发送。"
-    problem = ATTACHMENT_ERRORS.get(reason) or OPEN_ERRORS.get(reason)
+    problem = ATTACHMENT_ERRORS.get(reason) or send_problem(reason)
     if problem:
         return problem
     # Never expose raw UIA errors, which can contain paths or user text.
@@ -61,14 +59,25 @@ def attachment_problem(exc):
             return f"{stage}时中断{code}，{status}。请按 Ctrl+Alt+Q 核对 QQ 输入框和记录。"
     return "附件请求中断，结果未确认。请核对 QQ 输入框和记录，避免重复发送。"
 
-OPEN_ERRORS = {
-    "Clipboard unavailable": "无法安全暂存剪贴板，未粘贴。请检查剪贴板占用或改用附件按钮。",
-    "Next image unavailable": "后续图片未能粘贴，已停止。请按 Ctrl+Alt+Q 核对 QQ 输入框里已有的图片。",
+SEND_ERRORS = {
+    "Send button unavailable": "未能确认 QQ 发送按钮可用，未点击发送。请核对 QQ 草稿。",
+    "QQ renderer unavailable": "无法定位 QQ 输入窗口，尚未输入或发送。请检查官方 QQ 后再试。",
+    "Lost focus. Check QQ draft before continuing.": "QQ 输入框在提交前失去焦点，未点击发送。请按 Ctrl+Alt+Q 核对草稿。",
+    "Clipboard unavailable": "无法安全暂存剪贴板，尚未粘贴。请检查剪贴板占用。",
     "Check QQ and clipboard": "剪贴板已变化或无法恢复。请检查 QQ 草稿、聊天记录和剪贴板，避免重复发送。",
-    "Paste stopped: keys": "检测到快捷键仍按下，未执行粘贴。请松开 Ctrl、Shift、Alt、Win 和 V 键后再试。",
-    "Paste stopped: clipboard": "剪贴板内容或所属窗口已变化，未执行粘贴。附件仍保留在输入框中。",
+    "Paste stopped: keys": "检测到快捷键仍按下，未执行粘贴。请松开 Ctrl、Shift、Alt、Win、A 和 V 键后再试。",
+    "Paste stopped: clipboard": "剪贴板内容或所属窗口已变化，未执行粘贴。请核对 QQ 草稿。",
     "Paste stopped: foreground": "粘贴前 QQ 未处于前台，未执行粘贴。请核对 QQ 窗口状态。",
     "Paste stopped: blocked": "Windows 未接受粘贴按键，未执行粘贴。请检查 QQ 与独立窗口的运行权限。",
+}
+
+def send_problem(reason):
+    if reason in ("Incomplete or conflicting QQ draft. Check manually.", "Chat or draft changed",
+                  "QQ draft changed. Check manually."):
+        return "未能确认 QQ 当前会话和草稿，未点击发送。请核对 QQ 输入框。"
+    return SEND_ERRORS.get(reason) or OPEN_ERRORS.get(reason)
+
+OPEN_ERRORS = {
     "Clear draft first": "QQ 中有未完成的草稿，请按 Ctrl+Alt+Q 调回 QQ 检查。",
     "Restore QQ first": "QQ 窗口不在显示器范围内。",
     "Open target unavailable": "目标行已变化或出现重名，请核对最新会话列表。",
@@ -213,12 +222,14 @@ class Client:
                 return dict(ok=True, state=state)
             elif action == "send":
                 try:
-                    b.send_text(key, data["text"])
+                    b.send_text(key, data["text"], multiline=True)
                 except RuntimeError as exc:
-                    if str(exc) == "QQ still minimized":
+                    reason = str(exc)
+                    if reason == "QQ still minimized":
                         return dict(ok=False, minimized=True)
-                    if str(exc) == "QQ renderer unavailable":
-                        return dict(ok=False, problem="无法定位 QQ 输入窗口，尚未输入或发送。请检查官方 QQ 后再试。")
+                    problem = send_problem(reason)
+                    if problem:
+                        return dict(ok=False, problem=problem)
                     raise
             else:
                 raise ValueError
@@ -296,9 +307,10 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(15)
             if prefix:
                 size -= prefix
-                text = self.rfile.read(prefix).decode("utf-8")
-                if not text or len(text)>200 or not text.isprintable() or "\ufffc" in text:
-                    return reject("附件文字限单行 200 个可打印字符，未提交附件。")
+                try:
+                    text = chat_text(self.rfile.read(prefix).decode("utf-8"))
+                except ValueError:
+                    return reject("附件文字最多 200 个字符，可换行。请检查文字内容，未提交附件。")
             key = int(self.headers.get("X-Chat", ""))
             kind = self.headers.get("X-Kind")
             source = self.headers.get("X-Source", "picker")

@@ -12,6 +12,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    const errors=[];
    page.on('pageerror',err=>errors.push(err.message));
    let current=1,sends=0,opens=0,count=0,unread=0;
+   const multiline='第一行\n\n  第二行 🙂';
    const pictures=[],videos=[],attachments=[],batches=[];
    const thumbnails=[];
    let jpeg,releasePreview,historyEnabled=false,finishPage;
@@ -24,7 +25,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
        ...(historyEnabled?[{id:15,text:'[文件] clip.mp4 3 MB',stamp:'12:35',sender:'群昵称',
          preview:true,parts:['[文件]',{video:0},'clip.mp4','3 MB']}]:[]),
        ...Array.from({length:id===1?count:0},
-       (_,i)=>({id:50+i,mine:true,text:'repeat',badge:'LV.8 成员',sender:i?'长昵称'.repeat(36):'我'}))]
+       (_,i)=>({id:50+i,mine:true,text:multiline,badge:'LV.8 成员',sender:i?'长昵称'.repeat(36):'我'}))]
    });
    await page.route('**/*',async route=>{
      const url=new URL(route.request().url());
@@ -72,6 +73,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
        }
        if(op==='send'){
          sends++;
+         assert.equal(route.request().postDataJSON().text,sends===3?'uncertain\n草稿':multiline);
          await sleep(400);
          if(sends===3)return route.fulfill({status:409});
          count=sends-1;
@@ -169,9 +171,13 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    assert.equal(await page.textContent('.attachmentName'),'[图片] image.png');
    await page.fill('#input','x'.repeat(201));
    assert(await page.isDisabled('#send'));
-   await page.fill('#input','a\nb');
+   await page.fill('#input','a\tb');
    assert(await page.isDisabled('#send'));
-   const caption=' 图文 🙂 + 100% ';
+   await page.fill('#input','a\n'+'b'.repeat(198));
+   assert(await page.isEnabled('#send'));
+   await page.press('#input','Shift+Enter');
+   assert(await page.isDisabled('#send'));
+   const caption=' 图文 🙂\n\n + 100% ';
    await page.fill('#input',caption);
    await page.press('#input','Enter');
    await feedback(/发送结果未确认/);
@@ -336,7 +342,14 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    assert.equal(batches[2][5],'data'.repeat(20));
    assert(await page.isHidden('#attachment'));
    for(let i=1;i<=2;i++){
-     await page.fill('#input','repeat');
+     await page.fill('#input','第一行');
+     const height=await page.locator('#input').evaluate(el=>el.clientHeight);
+     await page.press('#input','Shift+Enter');
+     await page.press('#input','Shift+Enter');
+     await page.keyboard.insertText('  第二行 🙂');
+     assert.equal(await page.inputValue('#input'),multiline);
+     assert(await page.locator('#input').evaluate(el=>el.clientHeight)>height);
+     assert.equal(sends,i-1);
      await page.press('#input','Enter');
      assert.equal(await page.locator('.delivery').count(),i);
      await ready();
@@ -356,10 +369,10 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
      const sender=el.querySelector('.sender');
      return el.scrollWidth===el.clientWidth&&sender.scrollWidth>sender.clientWidth;
    }));
-   await page.fill('#input','uncertain');
+   await page.fill('#input','uncertain\n草稿');
    await page.press('#input','Enter');
    await feedback(/发送结果未确认/);
-   assert.equal(await page.inputValue('#input'),'uncertain');
+   assert.equal(await page.inputValue('#input'),'uncertain\n草稿');
    assert.equal(await page.locator('.delivery').count(),0);
    await sleep(1450);
    await feedback(/发送结果未确认/);
@@ -371,7 +384,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    await feedback(/发送结果未确认/);
    await page.click('#dismissFeedback');
    await feedback(/^$/);
-   assert.equal(await page.inputValue('#input'),'uncertain');
+   assert.equal(await page.inputValue('#input'),'uncertain\n草稿');
    assert.equal(sends,3);
    assert.equal(opens,3);
    historyEnabled=true;

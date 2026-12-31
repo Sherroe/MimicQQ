@@ -342,8 +342,8 @@ function resize(){
  showAttachment(item);
  input.style.height='auto';input.style.height=input.scrollHeight+'px';
  const n=[...input.value].length;
- const invalid=/[\r\n\t\ufffc]/.test(input.value);
- $('count').textContent=invalid?'仅限单行纯文本':n>150?n+'/200':'';
+ const invalid=/[\x00-\x09\x0b-\x1f\x7f-\x9f\ufffc]/.test(input.value);
+ $('count').textContent=invalid?'包含不支持的字符':n>150?n+'/200':'';
  $('send').disabled=!editable()||(!item&&!input.value.trim())||n>200||invalid;
 }
 input.oninput=()=>{drafts.set(selected,input.value);resize()};
@@ -436,7 +436,8 @@ function message(m){
  if(m.parts){
    const body=node('div','','body');
    for(const part of m.parts){
-     if(body.childNodes.length)body.append(' ');
+     if(body.lastChild&&!body.lastChild.textContent.endsWith('\n')&&
+        !(typeof part==='string'&&part.startsWith('\n')))body.append(' ');
      if(typeof part==='string'){body.append(part);continue}
      const video=typeof part==='object'&&Number.isInteger(part?.video);
      const kind=video?'video':'picture',index=video?part.video:part;
@@ -550,11 +551,14 @@ async function runAction(op){
  if(busy||!chat()||problem)return;
  const id=selected,send=op==='send';
  if(send&&current!==id)return;
- if(!send)briefError();
+ const items=send&&attachments.get(id);
+ if(send)sendProblems.delete(id);
+ briefError();
  // Ignore snapshots requested before this action.
  revision++;polling=false;busy=true;
  let state,entry,reload=true;
- if(send){
+ // Text has an optimistic bubble. Keep attachments visible until confirmed.
+ if(send&&!items){
    const rows=cache.get(id)||[];
    entry={chat:id,mine:true,text:input.value,status:'发送中…',started:Date.now(),
           after:Math.max(0,...rows.map(m=>m.id))};
@@ -563,9 +567,9 @@ async function runAction(op){
    input.value='';
  }
  render();
- if(send)toBottom();
+ if(entry)toBottom();
  try{
-   const result=await api(send?{op,id,text:entry.text}:{op,id});
+   const result=items?await uploadAttachments(id,items):await api(entry?{op,id,text:entry.text}:{op,id});
    if(result.minimized)return;
    state=result.state;
    reload=!state||result.refresh;
@@ -575,9 +579,12 @@ async function runAction(op){
      return;
    }
    if(!result.ok)throw Error();
-   if(send){
-     entry.status='等待 QQ 同步';
-     drafts.delete(id);
+   if(send)drafts.delete(id);
+   if(entry)entry.status='等待 QQ 同步';
+   if(items){
+     attachments.delete(id);
+     input.value='';
+     toBottom();
    }
  }catch{
    if(send)sendProblems.set(id,unconfirmed);
@@ -594,48 +601,29 @@ async function runAction(op){
    if(reload)void refresh();
  }
 }
-async function sendAttachment(id,items){
+async function uploadAttachments(id,items){
  const {file,kind,source}=items[0];
  const caption=new TextEncoder().encode(input.value);
  const batch=items.length>1;
  const manifest=batch?new TextEncoder().encode(JSON.stringify(items.map(({file})=>[file.name,file.size]))):null;
- revision++;polling=false;busy=true;render();
- try{
-   const body=batch?new Blob([caption,manifest,...items.map(it=>it.file)]):caption.length?new Blob([caption,file]):file;
-   const response=await fetch('/attachment',{method:'POST',body,
-     headers:{Authorization:headers.Authorization,
-       'Content-Type':batch?'application/x-mimicqq-images':caption.length?'application/x-mimicqq-mixed':'application/octet-stream',
-       'X-Text-Bytes':String(caption.length),
-       'X-Chat':String(id),'X-Kind':kind,'X-Source':batch?'paste':source,
-       ...(batch?{'X-Manifest-Bytes':String(manifest.length)}:{'X-Name':encodeURIComponent(file.name)})}});
-   const result=await response.json();
-   if(result.ok){
-     attachments.delete(id);
-     drafts.delete(id);
-     input.value='';
-     toBottom();
-   }else sendProblems.set(id,result.problem||unconfirmed);
- }catch{
-   sendProblems.set(id,unconfirmed);
- }finally{
-   busy=false;render();
-   if(selected===id&&editable()&&!sendProblems.has(id)&&!dialog.open&&document.hasFocus())input.focus();
-   void refresh();
- }
+ const body=batch?new Blob([caption,manifest,...items.map(it=>it.file)]):caption.length?new Blob([caption,file]):file;
+ const response=await fetch('/attachment',{method:'POST',body,
+   headers:{Authorization:headers.Authorization,
+     'Content-Type':batch?'application/x-mimicqq-images':caption.length?'application/x-mimicqq-mixed':'application/octet-stream',
+     'X-Text-Bytes':String(caption.length),
+     'X-Chat':String(id),'X-Kind':kind,'X-Source':batch?'paste':source,
+     ...(batch?{'X-Manifest-Bytes':String(manifest.length)}:{'X-Name':encodeURIComponent(file.name)})}});
+ return response.json();
 }
 $('composer').onsubmit=e=>{
  e.preventDefault();
  if($('send').disabled)return;
- sendProblems.delete(selected);
- briefError();
- const attachment=attachments.get(selected);
- if(attachment)return sendAttachment(selected,attachment);
  runAction('send');
 };
 input.onkeydown=e=>{
- if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229){
+ if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){
    e.preventDefault();
-   if(!e.repeat&&!e.shiftKey)$('composer').requestSubmit();
+   if(!e.repeat)$('composer').requestSubmit();
  }
 };
 refresh().then(()=>{

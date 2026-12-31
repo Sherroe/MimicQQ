@@ -215,7 +215,8 @@ function Class-Filter($name){
 $headerFilter=Class-Filter 'chat-header__contact-name'
 $submitFilter=[Windows.Automation.OrCondition]::new($headerFilter,(Class-Filter 'send-msg'))
 $paneFilter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Pane)
-$actionFilter=[Windows.Automation.OrCondition]::new($headerFilter,$paneFilter,(Class-Filter 'ProseMirror ExEditor-qq-msg-editor is-empty'))
+$actionFilter=[Windows.Automation.OrCondition]::new($headerFilter,$paneFilter,
+ (Class-Filter 'ProseMirror ExEditor-qq-msg-editor is-empty'),(Class-Filter 'ProseMirror ExEditor-qq-msg-editor'))
 $viewFilter=[Windows.Automation.OrCondition]::new($headerFilter,$paneFilter,(Class-Filter 'ml-item'),(Class-Filter 'message'))
 function Get-QQWindow {
  # Asking every desktop application for its UIA name can block on unrelated windows.
@@ -327,6 +328,20 @@ $messageKinds=@{
  'call-element'='通话'; 'av-call-element'='通话'; 'group-notice-element'='群公告'
  'music-element'='音乐'; 'vote-element'='投票'; 'markdown-element'='Markdown'
 }
+function Join-MessageText($values){
+ # UIA sometimes returns a line break as its own text node. Keep spaces the
+ # sender typed, but do not insert separator spaces on either side of a break.
+ $joined=$values -join ' '
+ if(!$joined.Contains("`n")){return $joined}
+ $result=[Text.StringBuilder]::new()
+ foreach($part in $values){
+   if($result.Length -and $result[$result.Length-1] -ne [char]10 -and !$part.StartsWith("`n")){
+     $null=$result.Append(' ')
+   }
+   $null=$result.Append($part)
+ }
+ return $result.ToString()
+}
 function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewWalker,$row=$null,$targets=$null){
  $area='text'
  $fields=@{stamp=@();badge=@();sender=@();text=@()}
@@ -416,7 +431,7 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
      }
    }
    if($node.Cached.ControlType -ne [Windows.Automation.ControlType]::Text -or !$node.Cached.Name){continue}
-   $value=$node.Cached.Name
+   $value=([string]$node.Cached.Name).Replace("`r`n","`n").Replace("`r","`n")
    $value
    $field='text'
    if($area -eq 'stamp'){$field='stamp'}
@@ -441,13 +456,13 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
      $raw=if($raw){@($raw)+$name}else{$name}
    }
  }
- $text=$fields.text -join ' '
+ $text=Join-MessageText $fields.text
  if(!$pictures.Count -and !$videos.Count -and [string]::IsNullOrWhiteSpace($text)){
    $text='[未识别消息]'
    $kinds+='未识别消息'
    $raw=if($raw){@($raw)+$text}else{$text}
  }
- $record=@{raw=($raw -join ' ');text=$text;stamp=($fields.stamp -join ' ');
+ $record=@{raw=(Join-MessageText $raw);text=$text;stamp=($fields.stamp -join ' ');
           badge=($fields.badge -join ' ');sender=($fields.sender -join '');
           mine=($outerSelf -or $contentSelf)}
  if($kinds.Count -or $descriptions.Count){$record.preview=$true}
@@ -517,9 +532,15 @@ function Wait-ChatTitle($expected){
  } while($timer.ElapsedMilliseconds -lt 4000)
  throw 'Open timeout'
 }
-function Draft($e){
+function Draft($e,[string]$expected=''){
  $v=$e.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(-1)
- $v.TrimEnd([char[]](13,10))
+ $v=$v.Replace("`r`n","`n").Replace("`r","`n")
+ # A user-supplied final line break is part of the draft. Never synthesize it.
+ if($expected.Contains("`n")){
+   if($v.EndsWith($expected+"`n",[StringComparison]::Ordinal)){return $v.Substring(0,$v.Length-1)}
+   return $v
+ }
+ $v.TrimEnd([char]10)
 }
 function Restore-Editor($origin,$ownerId,$saved,$qqHandle,$renderer){
  $method='already'
@@ -611,40 +632,116 @@ function Assert-QQFocus($editor,$h,$r){
  }
 }
 function Write-QQCharacters($editor,$h,$r,[string]$text){
+ if($text -match '[\r\n]'){throw 'Unexpected line break'}
  # Post in order, without a Windows timer tick between UTF-16 code units.
  foreach($ch in $text.ToCharArray()){
    Assert-QQFocus $editor $h $r
    if(![NativeQQ]::PostMessageW($r,258,[IntPtr][int]$ch,[IntPtr]1)){throw 'Input failed. Check QQ draft.'}
  }
 }
-function Write-QQDraft($editor,$h,$r,[string]$text){
- Write-QQCharacters $editor $h $r $text
- $wait=[Diagnostics.Stopwatch]::StartNew()
- do {
-   Assert-QQFocus $editor $h $r
-   $draft=Draft $editor
-   if($text.Equals($draft,[StringComparison]::Ordinal)){return}
-   if(!$text.StartsWith($draft,[StringComparison]::Ordinal)){break}
-   Start-Sleep -Milliseconds 5
- } while($wait.ElapsedMilliseconds -lt 400)
- throw 'Incomplete or conflicting QQ draft. Check manually.'
+function Test-QQEditorEmpty($editor){
+ return ($editor.Current.ClassName -cmatch '(^| )is-empty( |$)' -and !(Draft $editor))
 }
-function Submit-QQDraft($win,$editor,$h,$r,$title,$text){
- # One fresh tree for the button and header. Draft and focus are always live.
- $currentNodes=Get-Nodes $win $classCache $submitFilter
- try {$button=One $currentNodes 'send-msg';$null=One $currentNodes 'chat-header__contact-name'}
- catch {$currentNodes=Get-Nodes $win;$button=One $currentNodes 'send-msg'}
- if((Title $currentNodes) -cne $title -or !$button.Current.IsEnabled){throw 'Check QQ chat and draft manually'}
- $invoke=$button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
- if(!$text.Equals((Draft $editor),[StringComparison]::Ordinal)){throw 'QQ draft changed. Check manually.'}
+function Test-QQReplacement($editor,$op){
+ if(Test-QQEditorEmpty $editor){return $false}
+ # Only explicit sends from the independent chat may take over a draft.
+ if(!$env:QQ_WEB_CAPTION -or $op -notin @('send','attachment')){throw 'Clear draft first'}
+ return $true
+}
+function Get-DraftMediaIds($editor){
+ foreach($node in (Get-Nodes $editor $messageCache)){
+   if($node.Cached.ControlType -eq [Windows.Automation.ControlType]::Image -or
+      $node.Cached.ClassName -cmatch '(^| )(editor-el--inline-block|file-element|file-node)( |$)'){
+     $id=$node.GetRuntimeId() -join ','
+     if(!$id){throw 'Unknown attachment draft'}
+     $id
+   }
+ }
+}
+function Invoke-QQPaste($paste,$editor,$h,$r,[bool]$replace){
+ Assert-QQFocus $editor $h $r
+ $outcome=$paste.Paste($h,$replace)
+ if($outcome -cne 'sent'){throw "Paste stopped: $outcome"}
+}
+function Close-QQPaste($paste){
+ if($paste){try{$paste.Dispose()}catch{throw 'Check QQ and clipboard'}}
+}
+function Paste-QQText($editor,$h,$r,[string]$text,$title,$paste,$req=$null,$draftId=$null,[bool]$replace=$false){
+ # Never type a Return key into QQ. Its meaning depends on QQ's send shortcut.
+ Assert-QQFocus $editor $h $r
+ try{$paste.SetText($text)}catch{throw 'Clipboard unavailable'}
+ if((Title) -cne $title){throw 'Chat or draft changed'}
+ if($req){
+   if($replace){throw 'Attachment draft changed'}
+   if((Get-AttachmentDraft $editor $req) -cne $draftId){throw 'Attachment draft changed'}
+ }elseif(!$replace -and !(Test-QQEditorEmpty $editor)){throw 'Chat or draft changed'}
+ Invoke-QQPaste $paste $editor $h $r $replace
+}
+function Write-QQDraft($editor,$h,$r,[string]$text,$title,[bool]$replace=$false){
+ $paste=$null
+ try{
+   if($replace -or $text.Contains("`n")){
+     $paste=New-AttachmentPaste
+     Paste-QQText $editor $h $r $text $title $paste -replace $replace
+     # An identical old draft can match before QQ consumes the queued paste.
+     if($replace){Start-Sleep -Milliseconds 120}
+   }else{Write-QQCharacters $editor $h $r $text}
+   $limit=if($paste){1500}else{400}
+   $wait=[Diagnostics.Stopwatch]::StartNew()
+   do {
+     Assert-QQFocus $editor $h $r
+     $draft=Draft $editor $text
+     if($paste){
+       if(!$paste.Unchanged){throw 'Check QQ and clipboard'}
+       if((Title) -cne $title){throw 'Chat or draft changed'}
+     }
+     if($text.Equals($draft,[StringComparison]::Ordinal)){return}
+     if($paste){
+       # Ctrl+V replaces a whole document asynchronously. UIA may still
+       # expose the empty paragraph's LF or a partially rebuilt set of lines.
+       # Only reread here. Submit-QQDraft checks the full text again.
+       Start-Sleep -Milliseconds 25
+     }else{
+       if(!$text.StartsWith($draft,[StringComparison]::Ordinal)){break}
+       Start-Sleep -Milliseconds 5
+     }
+   } while($wait.ElapsedMilliseconds -lt $limit)
+   throw 'Incomplete or conflicting QQ draft. Check manually.'
+ }finally{Close-QQPaste $paste}
+}
+function Test-QQDraftCleared($editor,[string]$draft){
+ # QQNT may keep one ProseMirror trailing break in an empty editor. Only
+ # accept that placeholder after Invoke, and only with the empty class.
+ if(!$draft){return $true}
+ return ($draft.Equals("`n",[StringComparison]::Ordinal) -and
+         $editor.Current.ClassName -cmatch '(^| )is-empty( |$)')
+}
+function Get-QQSendAction($win,$title){
+ # Resolve button and header from the same snapshot. Only the lookup can
+ # fall back to the full tree. Callers verify the live draft before Invoke.
+ try{
+   $tree=Get-Nodes $win $classCache $submitFilter
+   try {$button=One $tree 'send-msg';$target=Title $tree}
+   catch {$tree=Get-Nodes $win;$button=One $tree 'send-msg';$target=Title $tree}
+   if(!$button.Current.IsEnabled){throw 'Disabled'}
+   $invoke=$button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+ }catch{throw 'Send button unavailable'}
+ if($target -cne $title){throw 'QQ chat title changed'}
+ return $invoke
+}
+function Submit-QQDraft($win,$editor,$h,$r,$title,$text,[bool]$replace=$false){
+ $invoke=Get-QQSendAction $win $title
+ if($replace -and @(Get-DraftMediaIds $editor).Count){throw 'QQ draft changed. Check manually.'}
+ if(!$text.Equals((Draft $editor $text),[StringComparison]::Ordinal)){throw 'QQ draft changed. Check manually.'}
  Assert-QQFocus $editor $h $r
  try {
    $invoke.Invoke()
    $wait=[Diagnostics.Stopwatch]::StartNew()
    do {
-     $draft=Draft $editor
-     if(!$draft){return}
-     if(!$text.Equals($draft,[StringComparison]::Ordinal)){break}
+     $draft=Draft $editor $text
+     if(Test-QQDraftCleared $editor $draft){return}
+     # The text range can clear one UIA update before the empty class arrives.
+     if($draft -cne "`n" -and !$text.Equals($draft,[StringComparison]::Ordinal)){break}
      Start-Sleep -Milliseconds 5
    } while($wait.ElapsedMilliseconds -lt 500)
  } catch {}
@@ -715,7 +812,7 @@ function Open-RecentChat($req,$win,$h,$title,$nodes,$origin,$ownerId){
    } else {
      $editor=One $nodes 'ExEditor-qq-msg-editor'
      $invoke=$target.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
-     if((Draft $editor) -or $editor.Current.ClassName -notmatch 'is-empty'){throw 'Clear draft first'}
+     if(!(Test-QQEditorEmpty $editor)){throw 'Clear draft first'}
      if(![string]::Equals((Title),$req.previous,[StringComparison]::Ordinal)){throw 'QQ chat title changed'}
      if(![string]::Equals((Get-RecentName $target),$req.title,[StringComparison]::Ordinal)){throw 'Open target unavailable'}
      Assert-Origin $origin $ownerId
@@ -1005,11 +1102,12 @@ function Assert-Picker($hwnd,$h,$processId){
    throw 'Attachment picker changed'
  }
 }
-function Confirm-AttachmentTarget($win,$req,$h){
+function Confirm-AttachmentTarget($win,$req,$h,[bool]$replace=$false){
  $tree=Get-View $win $true
  Confirm-Target $req $h (Title $tree) @(Read-Contacts $tree)
  $editor=One $tree 'ExEditor-qq-msg-editor'
- if((Draft $editor) -or $editor.Current.ClassName -cnotmatch '(^| )is-empty( |$)'){throw 'Clear draft first'}
+ if($replace){return}
+ if(!(Test-QQEditorEmpty $editor)){throw 'Clear draft first'}
  $children=Get-Nodes $editor $viewCache
  if($children.Count -and ($children.Count -ne 1 -or $children[0].Cached.ClassName -cne 'ProseMirror-trailingBreak')){
    throw 'Clear draft first'
@@ -1059,18 +1157,27 @@ function Select-QQAttachment($win,$req,$h,$renderer,$editor){
    Start-Sleep -Milliseconds 40
  }
 }
-function Confirm-AttachmentText($children,$start,$parentId,[string]$text,[string]$caption){
+function Confirm-AttachmentText($children,$start,$parentId,[string]$text,[string]$caption,$editorId){
  # Read both the text range and the UIA leaves. Strip only the editor's
  # object boundary and caret marker, never whitespace from the user's text.
  $marker=[char]0x200b
  $body=[Text.StringBuilder]::new()
  for($i=$start;$i -lt $children.Count;$i++){
    $node=$children[$i]
+   # A plain-text paste may create a sibling paragraph for each line.
+   if($caption.Contains("`n") -and $editorId -and
+      $node.Cached.ControlType -eq [Windows.Automation.ControlType]::Group -and
+      !$node.Cached.ClassName -and !$node.Cached.Name -and (Get-DraftParentId $node) -ceq $editorId){
+     $parentId=$node.GetRuntimeId() -join ','
+     if(!$parentId){throw 'Mixed draft mismatch'}
+     $null=$body.Append("`n")
+     continue
+   }
    if($node.Cached.ControlType -ne [Windows.Automation.ControlType]::Text -or
       (Get-DraftParentId $node) -cne $parentId){throw 'Mixed draft mismatch'}
-   if($node.Cached.ClassName -ceq 'ProseMirror-trailingBreak' -and $i -eq $children.Count-1 -and
-      $node.Cached.Name -ceq "`n"){continue}
-   $null=$body.Append([string]$node.Cached.Name)
+   $leaf=([string]$node.Cached.Name).Replace("`r`n","`n").Replace("`r","`n")
+   if($node.Cached.ClassName -ceq 'ProseMirror-trailingBreak' -and $leaf -ceq "`n"){continue}
+   $null=$body.Append($leaf)
  }
  if($text.StartsWith([string][char]0xfffc,[StringComparison]::Ordinal)){
    $text=$text.Substring(1)
@@ -1108,7 +1215,7 @@ function Get-InlineImageDraft($editor,$children,$text,[string]$caption,[int]$ima
  if($caption){
    $prefix=$boundary*($images-1)
    if(!$text.StartsWith($prefix,[StringComparison]::Ordinal)){throw 'Mixed draft mismatch'}
-   Confirm-AttachmentText $children ($images+1) $outerId $text.Substring($prefix.Length) $caption
+   Confirm-AttachmentText $children ($images+1) $outerId $text.Substring($prefix.Length) $caption ($editor.GetRuntimeId() -join ',')
  }else{
    if($children.Count -ne $images+3){throw 'Unknown attachment draft'}
    $placeholder=($boundary*$images)+$marker
@@ -1131,7 +1238,12 @@ function Get-DraftParentId($node){
  return $parent.GetRuntimeId() -join ','
 }
 function Get-AttachmentDraft($editor,$req,[string]$caption='',[int]$images=(1+$req.additional.Count)){
- $text=Draft $editor
+ $text=[string](Draft $editor $caption)
+ # Wait for the full caption before walking the UIA tree. Use that same
+ # range for the exact comparison so one check never mixes two snapshots.
+ if($caption -and !$text.TrimEnd([char]0x200b).EndsWith($caption,[StringComparison]::Ordinal)){
+   throw 'Mixed draft mismatch'
+ }
  if($editor.Current.ClassName -cmatch '(^| )is-empty( |$)'){
    if($text){throw 'Conflicting draft'}
    return
@@ -1171,11 +1283,13 @@ function New-AttachmentPaste($req){
    if(!('AttachmentPaste' -as [type])){
      Add-Type -Path (Resolve-Path 'AttachmentPaste.cs') -ReferencedAssemblies System.Drawing,System.Windows.Forms
    }
+   if(!$req){return [AttachmentPaste]::new()}
    return [AttachmentPaste]::new($req.path,($req.kind -eq 'image'))
  }catch{throw 'Clipboard unavailable'}
 }
-function Send-QQAttachment($win,$req,$h,$renderer,$editor,$progress=@{}){
- if(!$env:QQ_WEB_CAPTION -or $req.kind -notin @('image','file') -or ![IO.File]::Exists($req.path)){
+function Send-QQAttachment($win,$req,$h,$renderer,$editor,$progress=@{},[bool]$replace=$false){
+ if(!$env:QQ_WEB_CAPTION -or $req.kind -notin @('image','file') -or
+    $req.source -notin @('picker','paste') -or ![IO.File]::Exists($req.path)){
    throw 'Invalid attachment'
  }
  if($req.additional.Count){
@@ -1188,29 +1302,36 @@ function Send-QQAttachment($win,$req,$h,$renderer,$editor,$progress=@{}){
  $beforeId=if($last){$last.GetRuntimeId() -join ','}
  $paste=$null
  try{
-   if($req.source -eq 'paste'){
-     Confirm-AttachmentTarget $win $req $h
+   # Opening a native picker can lose the current selection or submit at once.
+   # With an existing draft, paste the staged file directly instead.
+   if($replace -or $req.source -eq 'paste'){
+     Confirm-AttachmentTarget $win $req $h $replace
      Assert-QQFocus $editor $h $renderer
      $paste=New-AttachmentPaste $req
-     Confirm-AttachmentTarget $win $req $h
-     Assert-QQFocus $editor $h $renderer
-     $outcome=$paste.Paste($h)
-     if($outcome -cne 'sent'){throw "Paste stopped: $outcome"}
-   }elseif($req.source -eq 'picker'){
+     Confirm-AttachmentTarget $win $req $h $replace
+     if($replace){
+       $progress.oldMedia=@(Get-DraftMediaIds $editor)
+       if((Title) -cne $req.title){throw 'Attachment target changed'}
+     }
+     Invoke-QQPaste $paste $editor $h $renderer $replace
+   }else{
      Select-QQAttachment $win $req $h $renderer $editor
-   }else{throw 'Unknown attachment source'}
-   return Wait-QQAttachment $win $req $h $renderer $editor $beforeId $paste $progress
- }finally{
-   if($paste){
-     try{$paste.Dispose()}catch{throw 'Check QQ and clipboard'}
+     if($req.text -match '\n'){$paste=New-AttachmentPaste}
    }
- }
+   return Wait-QQAttachment $win $req $h $renderer $editor $beforeId $paste $progress
+ }finally{Close-QQPaste $paste}
 }
 function Add-AttachmentText($editor,$req,$h,$renderer,$draftId,$paste){
- if((Title) -cne $req.title -or (Get-AttachmentDraft $editor $req) -cne $draftId){throw 'Attachment draft changed'}
- if($paste -and !$paste.Unchanged){throw 'Check QQ and clipboard'}
- Write-QQCharacters $editor $h $renderer $req.text
- # WM_CHAR is asynchronous. The caret and trailing break disappear when the
+ if($req.text.Contains("`n")){
+   # SetText checks ownership before changing the clipboard. Paste-QQText
+   # then rechecks the chat, attachment and focus just before Ctrl+V.
+   Paste-QQText $editor $h $renderer $req.text $req.title $paste $req $draftId
+ }else{
+   if((Title) -cne $req.title -or (Get-AttachmentDraft $editor $req) -cne $draftId){throw 'Attachment draft changed'}
+   if($paste -and !$paste.Unchanged){throw 'Check QQ and clipboard'}
+   Write-QQCharacters $editor $h $renderer $req.text
+ }
+ # Input is asynchronous. The caret and trailing break disappear when the
  # first character arrives. Wait for the full range before walking live nodes.
  $wait=[Diagnostics.Stopwatch]::StartNew()
  $failure='Mixed draft mismatch'
@@ -1220,8 +1341,6 @@ function Add-AttachmentText($editor,$req,$h,$renderer,$draftId,$paste){
    if((Title) -cne $req.title){throw 'Attachment target changed'}
    if($paste -and !$paste.Unchanged){throw 'Check QQ and clipboard'}
    try{
-     $range=[string](Draft $editor)
-     if(!$range.TrimEnd([char]0x200b).EndsWith($req.text,[StringComparison]::Ordinal)){continue}
      $current=Get-AttachmentDraft $editor $req $req.text
      if($current -cne $draftId){throw 'Attachment draft changed'}
      return
@@ -1256,6 +1375,11 @@ function Wait-QQAttachment($win,$req,$h,$renderer,$editor,$beforeId,$paste,$prog
      continue
    }
    if($draftId){
+     # Inline IDs consist of the outer paragraph followed by one ID per
+     # image. The paragraph can survive replacement, the old media cannot.
+     if($progress.oldMedia.Count -and ($draftId -split '/')[-1] -cin $progress.oldMedia){
+       throw 'Attachment draft changed'
+     }
      if($previous -and !$draftId.StartsWith($previous+'/',[StringComparison]::Ordinal)){
        throw 'Attachment draft changed'
      }
@@ -1279,14 +1403,7 @@ function Wait-QQAttachment($win,$req,$h,$renderer,$editor,$beforeId,$paste,$prog
        Add-AttachmentText $editor $req $h $renderer $draftId $paste
      }
      $progress.phase='verify'
-     try{
-       $btns=Get-Nodes $win $classCache $submitFilter
-       $send=One $btns 'send-msg'
-       $target=Title $btns
-       $invoke=$send.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
-     }catch{throw 'Attachment button unavailable'}
-     if($target -cne $req.title){throw 'Attachment target changed'}
-     if(!$send.Current.IsEnabled){throw 'Attachment button unavailable'}
+     $invoke=Get-QQSendAction $win $req.title
      if((Get-AttachmentDraft $editor $req $req.text) -cne $draftId){throw 'Attachment draft changed'}
      Assert-QQFocus $editor $h $renderer
      if($paste -and !$paste.Unchanged){throw 'Check QQ and clipboard'}
@@ -1299,7 +1416,7 @@ function Wait-QQAttachment($win,$req,$h,$renderer,$editor,$beforeId,$paste,$prog
        Start-Sleep -Milliseconds 60
        try{
          if((Title) -cne $req.title){break}
-         if($editor.Current.ClassName -cmatch '(^| )is-empty( |$)' -and !(Draft $editor)){return @{submitted=$true}}
+         if(Test-QQEditorEmpty $editor){return @{submitted=$true}}
        }catch{break}
      }while($timer.ElapsedMilliseconds -lt 1500)
      throw 'Attachment not cleared'
@@ -1440,7 +1557,7 @@ function ProcessRequest($req){
  if([NativeQQ]::IsIconic($h)){throw 'QQ still minimized'}
  if(!$r.ToInt64()){throw 'QQ renderer unavailable'}
  $editor=One $nodes 'ExEditor-qq-msg-editor'
- if((Draft $editor) -or $editor.Current.ClassName -notmatch 'is-empty'){throw 'Clear draft first'}
+ if((!$env:QQ_WEB_CAPTION -or $probe) -and !(Test-QQEditorEmpty $editor)){throw 'Clear draft first'}
  if($req.op -eq 'focus-prepare'){return @{title=$title;session="$h"}}
  if([NativeQQ]::Front() -ne $origin){throw 'Foreground changed during preparation'}
  $before=Get-EditorFocus $origin
@@ -1455,21 +1572,22 @@ function ProcessRequest($req){
      if($clock.ElapsedMilliseconds -ge 500 -or [NativeQQ]::Front() -notin @($origin,$h,$r)){throw 'QQ focus unavailable'}
      Start-Sleep -Milliseconds 5
    }
-   if((Title) -cne $title -or (Draft $editor)){throw 'Chat or draft changed'}
+   if((Title) -cne $title){throw 'Chat or draft changed'}
+   $replace=Test-QQReplacement $editor $req.op
    Assert-QQFocus $editor $h $r
    if($probe){return @{test='QQ focused; no input or send'}}
    if($req.op -eq 'attachment'){
      $stage='attachment'
      $progress=@{phase='prepare'}
-     try{return Send-QQAttachment $win $req $h $r $editor $progress}
+     try{return Send-QQAttachment $win $req $h $r $editor $progress $replace}
      catch{
        return @{error=$_.Exception.Message;phase=$progress.phase;line=$_.InvocationInfo.ScriptLineNumber}
      }
    }
    $stage='input'
-   Write-QQDraft $editor $h $r $req.text
+   Write-QQDraft $editor $h $r $req.text $title $replace
    $stage='submit'
-   Submit-QQDraft $win $editor $h $r $title $req.text
+   Submit-QQDraft $win $editor $h $r $title $req.text $replace
    $stage='cleared'
  } finally {
    try {
@@ -1488,7 +1606,9 @@ function ProcessRequest($req){
    } catch {[Console]::Error.WriteLine('[Focus] restore or measurement failed')}
  }
  $liveHeader=$null
- if((Title) -cne $title -or (Draft $editor)){throw 'Delivery uncertain. Check QQ before retry.'}
+ if((Title) -cne $title -or !(Test-QQDraftCleared $editor (Draft $editor $req.text))){
+   throw 'Delivery uncertain. Check QQ before retry.'
+ }
  return @{clicked=$true}
 }
 while($null -ne ($line=[Console]::ReadLine())){

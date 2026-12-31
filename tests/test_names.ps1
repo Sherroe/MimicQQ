@@ -76,6 +76,17 @@ if((Get-MessageRow $nodes[1..4] $walker).mine){throw 'Other direction'}
 if((Get-MessageRow $nodes[3..4] $walker).mine){throw 'Unknown direction'}
 'PASS: cached text and message direction'
 
+$lines=@(
+ New-TestNode $text "first " ''
+ New-TestNode $text "`r`n" ''
+ New-TestNode $text "`n  second`rthird" ''
+)
+$multi=Get-MessageRow $lines $walker
+if(!$multi.text.Equals("first `n`n  second`nthird") -or !$multi.raw.Equals($multi.text)){
+ throw 'Newline, spacing or indentation changed'
+}
+'PASS: split and embedded line breaks, unchanged message spacing'
+
 $groupRow=@(
  New-TestNode $group '' 'message__timestamp no-copy'
  New-TestNode $text '12:35' ''

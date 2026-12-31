@@ -10,7 +10,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 public sealed class AttachmentPaste : IDisposable {
-    const uint BitmapFormat = 2, Dib = 8, FileDrop = 15, DibV5 = 17;
+    const uint BitmapFormat = 2, Dib = 8, UnicodeText = 13, FileDrop = 15, DibV5 = 17;
     [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool CloseClipboard();
     [DllImport("user32.dll")] static extern bool EmptyClipboard();
@@ -139,10 +139,23 @@ public sealed class AttachmentPaste : IDisposable {
         if (failed) throw new IOException("Clipboard restore incomplete");
     }
 
-    public AttachmentPaste(string path, bool image) {
+    public AttachmentPaste() {
         owner.CreateHandle(new CreateParams { Parent = new IntPtr(-3) }); // HWND_MESSAGE
+    }
+
+    public AttachmentPaste(string path, bool image) : this() {
         try { Load(path, image); }
         catch { owner.DestroyHandle(); throw; }
+    }
+
+    static byte[] TextBytes(string text) {
+        if (text.IndexOf('\0') >= 0) throw new InvalidDataException();
+        return Encoding.Unicode.GetBytes(text.Replace("\r\n", "\n").Replace('\r', '\n')
+                                             .Replace("\n", "\r\n") + "\0");
+    }
+
+    public void SetText(string text) {
+        Publish(UnicodeText, TextBytes(text), null);
     }
 
     public void NextImage(string path) {
@@ -156,6 +169,11 @@ public sealed class AttachmentPaste : IDisposable {
         bool pixels = image && ext != ".gif" && ext != ".webp";
         byte[] payload = pixels ? ImageDib(path) : FileList(path);
         byte[] png = pixels && ext == ".png" ? File.ReadAllBytes(path) : null;
+        Publish(pixels ? Dib : FileDrop, payload, png);
+    }
+
+    void Publish(uint format, byte[] payload, byte[] png) {
+        if (owner.Handle == IntPtr.Zero) throw new ObjectDisposedException("AttachmentPaste");
         Open();
         try {
             // Snapshot only once, then replace only our own preceding image.
@@ -165,7 +183,7 @@ public sealed class AttachmentPaste : IDisposable {
             try {
                 Put(RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing"), new byte[4]);
                 if (png != null) Put(RegisterClipboardFormat("PNG"), png);
-                Put(pixels ? Dib : FileDrop, payload);
+                Put(format, payload);
             } catch { Restore(); throw; }
         } finally { CloseClipboard(); }
         // CloseClipboard can publish additional formats and advance the sequence.
@@ -174,27 +192,39 @@ public sealed class AttachmentPaste : IDisposable {
         active = true;
     }
 
-    public string Paste(IntPtr target) {
+    static Input[] PasteKeys(bool replace) {
+        // Keep Ctrl down for the entire selection and paste. No Delete or Return.
+        if (replace) return new Input[] {
+            new Input(0x11,false), new Input(0x41,false), new Input(0x41,true),
+            new Input(0x56,false), new Input(0x56,true), new Input(0x11,true) };
+        return new Input[] { new Input(0x11,false), new Input(0x56,false),
+                             new Input(0x56,true), new Input(0x11,true) };
+    }
+
+    public string Paste(IntPtr target) { return Paste(target, false); }
+
+    public string Paste(IntPtr target, bool replace) {
+        if (replace && GetAsyncKeyState(0x41) < 0) return "keys";
         foreach (int key in new int[]{0x10,0x11,0x12,0x5B,0x5C,0x56})
             if (GetAsyncKeyState(key) < 0) return "keys";
-        Input[] keys = { new Input(0x11,false), new Input(0x56,false),
-                         new Input(0x56,true), new Input(0x11,true) };
+        Input[] keys = PasteKeys(replace);
         if (!Unchanged) return "clipboard";
         if (GetForegroundWindow() != target) return "foreground";
         int size = Marshal.SizeOf(typeof(Input));
-        uint sent = SendInput(4,keys,size);
-        if (sent != 0 && sent != 4) {
+        uint sent = SendInput((uint)keys.Length,keys,size);
+        if (sent != 0 && sent != keys.Length) {
             // Release only keys that went down without a corresponding up.
-            if (sent == 2) SendInput(1,new Input[]{keys[2]},size);
-            SendInput(1,new Input[]{keys[3]},size);
+            if (sent % 2 == 0) SendInput(1,new Input[]{keys[sent]},size);
+            SendInput(1,new Input[]{keys[keys.Length-1]},size);
             throw new IOException("Incomplete paste");
         }
-        return sent == 4 ? "sent" : "blocked";
+        return sent == keys.Length ? "sent" : "blocked";
     }
 
     public void Dispose() {
-        if (!active) return;
+        if (owner.Handle == IntPtr.Zero) return;
         try {
+            if (!active) return;
             Open();
             try { if (Unchanged) Restore(); }
             finally { CloseClipboard(); }

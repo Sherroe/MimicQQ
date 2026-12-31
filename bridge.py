@@ -13,6 +13,15 @@ ids = itertools.count(int(time.time()))
 def uid(name):
     return int(hashlib.sha256(name.encode()).hexdigest()[:12],16)+10000
 
+def chat_text(text):
+    """Normalize only line endings, preserving blank lines and indentation."""
+    if not isinstance(text, str):
+        raise ValueError("Expected text")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > 200 or "\ufffc" in text or not text.replace("\n", "").isprintable():
+        raise ValueError("Expected up to 200 printable characters or line breaks")
+    return text
+
 @dataclass(slots=True)
 class Message:
     id: int
@@ -371,23 +380,24 @@ class Bridge:
     def send_attachment(self, key, kind, path, source="picker", text="", additional=()):
         """Only the local client supplies a staged file, never a OneBot path."""
         with self.lock:
+            text = chat_text(text)
             if (type(key) is not int or key != self.current or key not in self.names
                     or not self.session or kind not in ("image", "file")
                     or source not in ("picker", "paste") or not path.is_file()
                     or additional and (kind != "image" or source != "paste" or len(additional) > 19
-                                       or not all(item.is_file() for item in additional))
-                    or not isinstance(text,str) or len(text)>200 or not text.isprintable() or "\ufffc" in text):
+                                       or not all(item.is_file() for item in additional))):
                 raise ValueError("Attachment target unavailable")
             batch = {"additional":[str(item) for item in additional]} if additional else {}
             return self.worker(op="attachment", title=self.names[key], session=self.session,
                                kind=kind, path=str(path), source=source, text=text, **batch)
 
-    def send_text(self, key, text):
+    def send_text(self, key, text, *, multiline=False):
         with self.lock:
             if key is None or key != self.current:
                 raise ValueError("Open the matching chat in QQ first")
-            if not isinstance(text,str) or not text.strip() or len(text)>200 or not text.isprintable():
-                raise ValueError("Single line, 1-200 printable characters")
+            text = chat_text(text)
+            if not text.strip() or (not multiline and "\n" in text):
+                raise ValueError("Invalid message text")
             self.worker(op="send",title=self.names[key],session=self.session,text=text)
 
     def call(self,a,p):

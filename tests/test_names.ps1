@@ -356,6 +356,33 @@ $unresolved=Get-MessageRow @($others,$reply,$quotedText,$answer)
 if($unresolved.quoteCount -or $unresolved.text -cne '[引用] Hi @Bob Thanks'){throw 'Stale quote lost content'}
 if((Get-MessageRow @((New-TestNode $text '[引用] literal @text' ''))).quoteCount){throw 'Split literal quote'}
 'PASS: native quote boundary, optional mention, media ordering and stale fallback'
+$reply.Current=$reply.Cached
+$reply.Next=$answer
+$thumbnail=New-TestNode $group '' 'thumbnail'
+$thumbnail.Current=$thumbnail.Cached
+$thumbnail.Parent=$reply
+$image=New-TestNode ([Windows.Automation.ControlType]::Image) '' 'preview'
+$flag1=New-TestNode $text 'false' ''
+$flag2=New-TestNode $text 'false' ''
+foreach($flag in @($flag1,$flag2)){
+ $flag.Current=@{IsOffscreen=$true}
+ $flag.Parent=$thumbnail
+}
+$children=@($image,$flag1,$flag2)
+$quoteRow=@($others,$reply,$quotedAuthor,$thumbnail,$image,$flag1,$flag2,$answer)
+$parsed=Get-MessageRow $quoteRow
+if($parsed.text -cne '[引用] Alice [图片] Thanks' -or $parsed.raw -cne $parsed.text -or
+   $parsed.quoteCount -ne 3 -or $parsed.parts[2] -cne '[图片]' -or $parsed.pictures){
+ throw 'Quoted thumbnail flags leaked or became a clickable picture'
+}
+$flag1.Current.IsOffscreen=$false
+if((Get-MessageRow $quoteRow).text -cne '[引用] Alice false false Thanks'){throw 'Visible text hidden'}
+$literal=New-TestNode $text 'false' ''
+$literal.Parent=$reply
+if((Get-MessageRow @($others,$reply,$quotedAuthor,$literal,$answer,$literal)).text -cne '[引用] Alice false Thanks false'){
+ throw 'Literal false in quoted or ordinary text removed'
+}
+'PASS: quoted thumbnail placeholder, unchanged visible and literal false text'
 $wrapper=New-TestNode $group '' 'ml-item'
 $extra=New-TestNode $group '' 'ml-item'
 $selected=@(Get-MessageRows @($wrapper,$message,$extra))

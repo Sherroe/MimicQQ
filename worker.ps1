@@ -372,6 +372,22 @@ function Join-MessageBadges($labels){
  }
  return (($level+' '+($titles -join ' ')).Trim())
 }
+function Get-QuotedImageTail($first,$walker){
+ # QQ exposes an unnamed quoted thumbnail followed by two hidden "false"
+ # labels. Match that subtree only. A literal text reply can also say false.
+ try{
+   $group=$walker.GetParent($first)
+   if($group.Current.ControlType -ne [Windows.Automation.ControlType]::Group -or
+      $walker.GetParent($group).Current.ClassName -cnotmatch '(^| )reply-element( |$)'){return}
+   $children=Get-Nodes $group $messageCache $all ([Windows.Automation.TreeScope]::Children)
+   if($children.Count -eq 3 -and $children[1] -eq $first -and
+      $children[0].Cached.ControlType -eq [Windows.Automation.ControlType]::Image -and
+      !$children[0].Cached.Name -and $children[0].Cached.ClassName -cnotmatch '(^| )pic-element( |$)' -and
+      $children[2].Cached.ControlType -eq [Windows.Automation.ControlType]::Text -and
+      $children[2].Cached.Name -ceq 'false' -and
+      $first.Current.IsOffscreen -and $children[2].Current.IsOffscreen){return $children[2]}
+ }catch{} # Leave the original text intact if the group changed.
+}
 function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewWalker,$row=$null,$targets=$null){
  $area='text'
  $fields=@{stamp=@();badge=@();sender=@();text=@()}
@@ -379,6 +395,7 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
  $videos=@()
  $parts=@()
  $afterQuote=$null
+ $imageTail=$null
  $quoteCount=0
  $avatars=@()
  $headerNames=@()
@@ -491,6 +508,11 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
    }
    if($node.Cached.ControlType -ne [Windows.Automation.ControlType]::Text -or !$node.Cached.Name){continue}
    $value=([string]$node.Cached.Name).Replace("`r`n","`n").Replace("`r","`n")
+   if($value -ceq 'false' -and $kinds -ccontains '引用' -and !$quoteCount){
+     if($imageTail -and $imageTail -eq $node){$imageTail=$null;continue}
+     $imageTail=Get-QuotedImageTail $node $walker
+     if($imageTail){$value='[图片]'}
+   }
    $value
    $field='text'
    if($area -eq 'stamp'){$field='stamp'}

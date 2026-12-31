@@ -22,6 +22,8 @@ nav button{height:40px}
 h3{font-size:13px;font-weight:500;margin:26px 11px 7px;color:var(--gray)}
 .row{text-align:left;height:38px;gap:6px}
 .row span,#name{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.row .unread{flex:none;margin-left:auto;min-width:19px;padding:0 5px;border-radius:12px;background:rgba(0,0,0,.07);color:black;font:500 12px/19px "Segoe UI",sans-serif;font-variant-numeric:tabular-nums;text-align:center}
+.dark .row .unread{background:rgba(255,255,255,.09);color:white}
 .row.selected,.row.selected:hover:not(:disabled){background:var(--active)}
 .row svg{width:16px;color:var(--gray)}
 #settings{text-align:left;justify-content:flex-start;padding:10px;border-top:1px solid var(--line);border-radius:12px;margin:3px 0 7px;font-weight:500}
@@ -45,6 +47,7 @@ header{padding:0 17px;gap:5px}
 :is(.picture,.video){display:inline;padding:0 3px;border-radius:5px;color:#1769ad;text-underline-offset:3px}
 .dark :is(.picture,.video){color:#8dc7ff}
 :is(.picture,.video):is(:hover,:focus-visible){text-decoration:underline}
+#mediaPreview{position:fixed;z-index:4;pointer-events:none;max-width:min(260px,calc(100vw - 24px));max-height:min(260px,38vh);border:3px solid var(--bg);border-radius:12px;box-shadow:0 3px 18px #0003,0 0 0 1px var(--line)}
 .stamp{text-align:center;color:var(--gray);font-size:12px;margin-bottom:-10px}
 .page{display:block;margin:4px auto;padding:6px 14px;font-size:13px;color:var(--gray);border-radius:14px}
 [aria-busy=true] .page{opacity:.55;cursor:progress}

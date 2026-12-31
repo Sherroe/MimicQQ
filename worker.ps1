@@ -131,6 +131,17 @@ public static class NativeQQ {
  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
  [DllImport("user32.dll")] static extern uint GetClassLongW(IntPtr h,int index);
+ public static bool IsParked(IntPtr main){
+  IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+  if(old==IntPtr.Zero)return false;
+  try {
+   Rect r;
+   MonitorInfo info=new MonitorInfo(); info.size=Marshal.SizeOf(info);
+   return !IsIconic(main) && GetWindowRect(main,out r) &&
+          GetMonitorInfo(MonitorFromWindow(main,0),ref info) &&
+          r.left==info.screen.right-1 && r.top==info.screen.bottom-1;
+  } finally { SetThreadDpiAwarenessContext(old); }
+ }
  public static bool MediaClick(IntPtr main,IntPtr renderer,IntPtr origin,int x,int y,bool video){
   // UIA reports physical screen pixels, even for a parked window. Never move the cursor.
   IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
@@ -186,6 +197,7 @@ $classCache.Add([Windows.Automation.AutomationElement]::ClassNameProperty)
 $viewCache=$classCache.Clone()
 $viewCache.TreeFilter=[Windows.Automation.Automation]::RawViewCondition
 $messageCache=$viewCache.Clone()
+$viewCache.Add([Windows.Automation.AutomationElement]::AutomationIdProperty)
 $messageCache.Add([Windows.Automation.AutomationElement]::ControlTypeProperty)
 $messageCache.Add([Windows.Automation.AutomationElement]::NameProperty)
 function Class-Filter($name){
@@ -225,13 +237,19 @@ function Get-View($win,$action){
  } catch {return ,(Get-Nodes $win $cache)}
 }
 $txt=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Text)
-function Get-RecentName($row){
+function Get-RecentName($row,$unread=$null){
  $first=$row.FindFirst($scope,$txt)
  if(!$first){return ''}
  $walker=[Windows.Automation.TreeWalker]::RawViewWalker
  $info=$walker.GetParent($first)
  if(!$info -or $info.Current.ClassName -cnotmatch '(^| )item__info( |$)'){return ''}
- return Join-RecentName $first $walker
+ $name=Join-RecentName $first $walker
+ if($name -and $null -ne $unread){
+   # A stale badge must never remove the conversation or invalidate the poll.
+   try {$count=Get-RecentUnread $info $walker} catch {$count=-1}
+   $unread.Add($count)
+ }
+ return $name
 }
 function Join-RecentName($part,$walker){
  # Only the leading raw Text siblings belong to the name. The control
@@ -243,15 +261,38 @@ function Join-RecentName($part,$walker){
  }
  return $name.ToString()
 }
-function Get-MessageRows($tree){
+function Get-RecentUnread($info,$walker){
+ # Only inspect the badge within item__info. Numeric names and summaries are not counts.
+ $wrapper=$walker.GetLastChild($info)
+ if(!$wrapper){return 0}
+ $class='(^| )q-badge-num( |$)'
+ $badge=$wrapper
+ if($wrapper.Current.ClassName -cnotmatch $class){
+   $badge=$walker.GetFirstChild($wrapper)
+   if(!$badge -or $badge.Current.ClassName -cnotmatch $class){return 0}
+ }
+ # QQ can update the visible number before refreshing the parent's accessible name.
+ for($depth=0;$badge -and $depth -lt 4;$depth++){
+   $label=([string]$badge.Current.Name).Trim()
+   if($label -cmatch '^([0-9]{1,9})(\+?)$'){
+     return [int]$Matches[1]+[int]($Matches[2] -eq '+')
+   }
+   $badge=$walker.GetFirstChild($badge)
+ }
+ if($wrapper.Current.Name -cmatch '^\s*([0-9]{1,9})\s*条未读(消息)?\s*$'){return [int]$Matches[1]}
+ return -1
+}
+function Get-MessageRows($tree,$itemId=''){
  # Raw view returns list wrappers followed by their message descendants.
  # Keep the wrapper only when it has no standard message node.
  $pending=$null
+ $include=!$itemId
  foreach($node in $tree){
    if($node.Cached.ClassName -cmatch '^ml-item( |$)'){
      if($pending){$pending}
-     $pending=$node
-   }elseif($node.Cached.ClassName -cmatch '^message( |$)'){
+     $include=!$itemId -or $node.Cached.AutomationId -ceq $itemId
+     $pending=if($include){$node}
+   }elseif($include -and $node.Cached.ClassName -cmatch '^message( |$)'){
      $pending=$null
      $node
    }
@@ -288,9 +329,11 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
  $descriptions=@()
  # Only the first wrapper and content container count, ignoring nested quotes.
  $outerSelf=$contentSelf=$null
+ $outerContainer=$null
  $raw=foreach($node in $nodes){
    $classes=$node.Cached.ClassName -csplit '\s+'
    if($null -eq $outerSelf -and $classes -ccontains 'message-container'){
+     $outerContainer=$node
      $outerSelf=$classes -ccontains 'message-container--self'
    }
    if($null -eq $contentSelf -and $classes -ccontains 'msg-content-container'){
@@ -301,10 +344,15 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
      elseif($classes -ccontains 'message-container'){$area='header'}
      elseif($classes -ccontains 'msg-content-container'){$area='body'}
    }
-   # QQNT's compact media rows can omit user-name entirely. Only consider
-   # the outer header, before any media or embedded message content.
-   if($area -eq 'header' -and !$parts.Count -and $classes -ccontains 'avatar-span'){
-     $avatars+=$node
+   # file-message on the outer container emits [文件] before the sender.
+   # After a label, accept only an avatar directly under that same container.
+   if($area -eq 'header' -and $classes -ccontains 'avatar-span'){
+     if(!$parts.Count){$avatars+=$node}
+     elseif($parts.Count -eq 1 -and $outerContainer.Cached.ClassName -cmatch '(^| )file-message( |$)'){
+       try {
+         if($outerContainer.Equals($walker.GetParent($node))){$avatars+=$node}
+       } catch {} # A stale avatar must not discard the message.
+     }
      continue
    }
    # QQNT may only expose the cover and transfer mask in FindAll. Both
@@ -399,7 +447,18 @@ function Get-MessageRow($nodes,$walker=[Windows.Automation.TreeWalker]::RawViewW
    if($name -and $name -notmatch '^(头像|用户头像|avatar)$'){$record.sender=$name}
  }
  if($row){$record.rowId=$row.GetRuntimeId() -join ','}
- if($pictures.Count -or $videos.Count){$record.parts=$parts}
+ if($pictures.Count -or $videos.Count){
+   $record.parts=$parts
+   if($row){
+     # QQ recreates both the message and media runtime IDs on long scrolls.
+     try {
+       $item=if($row.Cached.ClassName -cmatch '^ml-item( |$)'){$row}else{$walker.GetParent($row)}
+       if($item.Current.ClassName -cmatch '^ml-item( |$)' -and $item.Current.AutomationId -cmatch '^[0-9]{15,22}$'){
+         $record.itemId=$item.Current.AutomationId
+       }
+     } catch {} # Older QQ builds can still use the live row and picture IDs.
+   }
+ }
  if($pictures.Count){$record.pictures=$pictures}
  if($videos.Count){$record.videos=$videos}
  return $record
@@ -686,12 +745,12 @@ function Poll-Checkpoint {
  [Console]::WriteLine('{"checkpoint":true}')
  if([Console]::ReadLine() -ne 'true'){throw 'Poll interrupted'}
 }
-function Read-Contacts($tree,$interruptible=$false){
+function Read-Contacts($tree,$interruptible=$false,$unread=$null){
  $i=0
  foreach($n in $tree){
    if($n.Cached.ClassName -match '^recent-contact-item( |$)'){
      if($interruptible -and ($i++ % 16) -eq 0){Poll-Checkpoint}
-     $name=Get-RecentName $n
+     $name=Get-RecentName $n $unread
      if($name){$name}
    }
  }
@@ -710,19 +769,26 @@ function Get-PageOffset($pattern,[double]$start,[double]$direction){
  return $start+$direction*65.0*$size/(100.0-$size)
 }
 function Find-Media($tree,$req){
- $rows=@(foreach($node in (Get-MessageRows $tree)){
-   if(($node.GetRuntimeId() -join ',') -ceq $req.rowId){$node}
- })
+ $stable=$req.op -eq 'thumbnail' -and $req.itemId -cmatch '^[0-9]{15,22}$'
+ if($stable){
+   $rows=@(Get-MessageRows $tree $req.itemId)
+   if(!$rows.Count){return}
+ }else{
+   $rows=@(foreach($node in (Get-MessageRows $tree)){
+     if(($node.GetRuntimeId() -join ',') -ceq $req.rowId){$node}
+   })
+ }
  if($rows.Count -ne 1){throw 'Media expired'}
  $children=Get-Nodes $rows[0] $messageCache
  $targets=@{picture=@();video=@()}
  $record=Get-MessageRow $children -targets $targets
- if($req.op -notin @('picture','video')){throw 'Unsupported media'}
- $items=$targets[$req.op]
+ $kind=if($req.op -eq 'thumbnail'){$req.kind}else{$req.op}
+ if($kind -cnotin @('picture','video')){throw 'Unsupported media'}
+ $items=$targets[$kind]
  # Closing QQKit can change a nickname in raw. Verify the exact message body
  # (including the image slots) and live row/image IDs, independent of labels.
  if($req.index -lt 0 -or $req.index -ge $items.Count -or !$req.mediaId -or
-    ($items[$req.index].GetRuntimeId() -join ',') -cne $req.mediaId -or $record.mine -ne $req.mine -or
+    (!$stable -and ($items[$req.index].GetRuntimeId() -join ',') -cne $req.mediaId) -or $record.mine -ne $req.mine -or
     $record.parts.Count -ne $req.parts.Count){throw 'Media expired'}
  for($i=0;$i -lt $record.parts.Count;$i++){
    $part=$record.parts[$i]
@@ -754,6 +820,77 @@ function Get-MediaPoint($image,$viewport){
  $y=[int]($r.Top+$r.Height/2)
  if($x -gt $v.Left+2 -and $x -lt $v.Right-2 -and $y -gt $v.Top+2 -and $y -lt $v.Bottom-2){
    return @{x=$x;y=$y}
+ }
+}
+function Get-ThumbnailTarget($req,$h,$tree){
+ Confirm-Target $req $h (Title $tree) @(Read-Contacts $tree)
+ if([NativeQQ]::IsIconic($h)){throw 'QQ still minimized'}
+ $image=Find-Media $tree $req
+ if(!$image){return}
+ $r=$image.Current.BoundingRectangle
+ $v=(Get-MediaViewport $image).Current.BoundingRectangle
+ if($v.IsEmpty -or (!$r.IsEmpty -and ($r.Width -gt $v.Width -or $r.Height -gt $v.Height))){
+   throw 'Media outside message list'
+ }
+ if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4 -or !$v.Contains($r)){$r=$null}
+ return @{image=$image;bounds=$r}
+}
+function Read-Thumbnail($req,$win,$h,$tree){
+ if(!$env:QQ_WEB_CAPTION -or $req.op -ne 'thumbnail'){throw 'Media requires chat window'}
+ if(!('PictureThumbnail' -as [type])){
+   Add-Type -Path (Resolve-Path 'PictureThumbnail.cs') -ReferencedAssemblies System.Drawing
+ }
+ $target=Get-ThumbnailTarget $req $h $tree
+ $r=$target.bounds
+ $restore=$false
+ try {
+   if(!$r){
+     # The web history can be much taller than the parked QQ viewport.
+     $list=Get-ListScroll $tree $false
+     if(!$list -or !$list.Current.VerticallyScrollable){throw 'Media outside message list'}
+     $original=$list.Current.VerticalScrollPercent
+     if($original -lt 0 -or $original -gt 100 -or ![NativeQQ]::IsParked($h) -or (Title $tree) -cne $req.title){
+       throw 'Media outside message list'
+     }
+     if(!$target){
+       # Seek only once, to the page where this exact item was last observed.
+       if($null -eq $req.position -or $req.position -lt 0 -or $req.position -gt 100 -or
+          [Math]::Abs($original-$req.position) -lt 0.00001){throw 'Media expired'}
+       $restore=$true
+       $script:lastRead=$null
+       Set-ListOffset $list $req.position
+       $target=Get-ThumbnailTarget $req $h (Get-View $win $false)
+       if(!$target){throw 'Media expired'}
+     }
+     if(!$target.bounds){
+       $scroll=$target.image.GetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern)
+       if(![NativeQQ]::IsParked($h)){throw 'Media moved'}
+       $restore=$true
+       $script:lastRead=$null
+       $scroll.ScrollIntoView()
+     }
+     # Wait for two stable samples. A recycled row must not yield another picture.
+     $timer=[Diagnostics.Stopwatch]::StartNew()
+     do {
+       Start-Sleep -Milliseconds 85
+       if(![NativeQQ]::IsParked($h)){throw 'Media moved'}
+       $previous=$r
+       $r=(Get-ThumbnailTarget $req $h (Get-View $win $false)).bounds
+       if($r -and $r -eq $previous){break}
+     } while($timer.ElapsedMilliseconds -lt 1200)
+     if(!$r -or $r -ne $previous){throw 'Media moved'}
+   }
+   $left=[Math]::Ceiling($r.Left)
+   $top=[Math]::Ceiling($r.Top)
+   $jpeg=[PictureThumbnail]::Capture($h,$left,$top,([Math]::Floor($r.Right)-$left),([Math]::Floor($r.Bottom)-$top))
+   if(!$jpeg -or $r -ne (Get-ThumbnailTarget $req $h (Get-View $win $false)).bounds){throw 'Media moved'}
+   return @{jpeg=$jpeg}
+ } finally {
+   if($restore -and [NativeQQ]::IsParked($h)){
+     $fresh=Get-View $win $false
+     Confirm-Target $req $h (Title $fresh) @(Read-Contacts $fresh)
+     if([NativeQQ]::IsParked($h)){Set-ListOffset $list $original $false}
+   }
  }
 }
 function Get-ViewerWindows($main,$processId){
@@ -1173,7 +1310,7 @@ function Wait-QQAttachment($win,$req,$h,$renderer,$editor,$beforeId,$paste,$prog
 }
 function ProcessRequest($req){
  $preparation=[Diagnostics.Stopwatch]::StartNew()
- if($req.op -ne 'read'){$script:lastRead=$null}
+ if($req.op -notin @('read','thumbnail')){$script:lastRead=$null}
  if($req.op -in @('send','attachment','focus-test','open','picture','video')){
    $origin=[NativeQQ]::Front()
    $ownerId=[NativeQQ]::Owner($origin)
@@ -1196,6 +1333,9 @@ function ProcessRequest($req){
  $liveHeader=One $nodes 'chat-header__contact-name'
  $title=Read-Header $liveHeader
  if(!$title){throw 'Open a chat first'}
+ if($req.op -eq 'thumbnail'){
+   return Read-Thumbnail $req $win $h $nodes
+ }
  if($req.op -in @('picture','video')){
    return Open-Media $req $win $h $title $nodes $origin $ownerId
  }
@@ -1209,8 +1349,9 @@ function ProcessRequest($req){
        $step=if($req.direction -eq 'previous'){-1}else{1}
        $next=Get-PageOffset $list $req.position $step
        Set-ListOffset $list $next
-       $rows=@(Read-Contacts (Get-View $win $false))
-       return @{rows=$rows;position=$list.Current.VerticalScrollPercent}
+       $unread=[Collections.Generic.List[int]]::new()
+       $rows=@(Read-Contacts (Get-View $win $false) $false $unread)
+       return @{rows=$rows;unread=$unread.ToArray();position=$list.Current.VerticalScrollPercent}
      } finally {Set-ListOffset $list $original}
    }
    $list=Get-ListScroll $nodes $false
@@ -1238,6 +1379,10 @@ function ProcessRequest($req){
  }
  $poll=$req.op -eq 'read' -and $req.background
  $messageRows=@(Get-MessageRows $nodes)
+ $unread=$null
+ if($env:QQ_WEB_CAPTION -and $req.op -in @('read','page')){$unread=[Collections.Generic.List[int]]::new()}
+ $rows=@(Read-Contacts $nodes $poll $unread)
+ if(!$rows.Count){throw 'No contacts. Open QQ chats and enable Narrator once.'}
  if($req.op -eq 'read' -and $env:QQ_WEB_CAPTION){
    # Runtime IDs are hints for skipping idle polls, never send targets.
    try {
@@ -1254,12 +1399,11 @@ function ProcessRequest($req){
      $tail=$messageRows[-1]
      $line=if($tail){Read-MessageRow $tail}
      if($line.raw -ceq $last.tail -and (Title) -ceq $title){
-       return @{unchanged=$true;session="$h";title=$title}
+       # The thread can be unchanged while other contacts receive new messages.
+       return @{unchanged=$true;session="$h";title=$title;rows=$rows;unread=$unread.ToArray()}
      }
    }
  }
- $rows=@(Read-Contacts $nodes $poll)
- if(!$rows.Count){throw 'No contacts. Open QQ chats and enable Narrator once.'}
  if($req.op -in @('read','page')){
    $i=0
    $messages=@(foreach($n in $messageRows){
@@ -1273,7 +1417,7 @@ function ProcessRequest($req){
      $script:lastRead=@{h=$h;title=$title;stamp=$stamp;tail=$messages[-1].raw;
                         age=[Diagnostics.Stopwatch]::StartNew()}
    }
-   return @{title=$title;rows=$rows;messages=$messages;session="$h";
+   return @{title=$title;rows=$rows;unread=$unread;messages=$messages;session="$h";
             position=$rail.Current.VerticalScrollPercent;offset=$thread.Current.VerticalScrollPercent}
  }
  $probe=$req.op -in @('focus-prepare','focus-test')

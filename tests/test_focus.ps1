@@ -3,9 +3,19 @@
 $base=if($PSScriptRoot){$PSScriptRoot}elseif(Test-Path .\tests\test_focus.ps1){'.\tests'}else{'.'}
 $source=Get-Content -LiteralPath (Join-Path $base '..\worker.ps1') -Raw -Encoding UTF8
 Invoke-Expression $source.Substring($source.IndexOf('function Restore-Editor'),$source.IndexOf('function ProcessRequest')-$source.IndexOf('function Restore-Editor'))
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
 Add-Type @"
+public class PictureThumbnail{
+ public static int captures=0;
+ public static string Capture(int h,int left,int top,int width,int height){
+   if(h!=2 || left!=2401 || top!=1200 || width!=199 || height!=100)throw new System.Exception("wrong crop");
+   captures++;
+   return "jpeg";
+ }
+}
 public class NativeQQ{
+ public static bool parked=false;
+ public static bool IsParked(int h){return parked;}
  public static string posted="";
  public static int loseAfter=-1;
  public static int GetForegroundWindow(){return active;}
@@ -196,9 +206,73 @@ $script:header='current'
 $script:img=@{Current=@{BoundingRectangle=@{Left=2400;Top=1200;Width=200;Height=100}}}
 $script:area=@{Current=@{BoundingRectangle=@{Left=2300;Top=1100;Right=3000;Bottom=4000}}}
 function Read-Contacts {return 'current'}
-function Get-View {return 'fresh'}
+function Get-View {
+ if($script:shiftPreview){$script:img.Current.BoundingRectangle=[Windows.Rect]::new(2402,1200,200,100)}
+ return 'fresh'
+}
 function Find-Media {return $script:img}
 function Get-MediaViewport {return $script:area}
+function Get-ListScroll {return $script:mockList}
+$thumbReq=@{session='2';title='current';op='thumbnail';kind='picture'}
+$readThumb={Read-Thumbnail $thumbReq @{} 2 @()}
+$originalImage=$script:img
+$originalArea=$script:area
+$script:area=@{Current=@{BoundingRectangle=[Windows.Rect]::new(2300,1100,500,400)}}
+$script:img=@{Current=@{BoundingRectangle=[Windows.Rect]::new(2299,1200,200,100)}}
+Assert-Stopped $readThumb '*outside message list*'
+if([PictureThumbnail]::captures){throw 'Captured partially clipped image'}
+$script:img.Current.BoundingRectangle=[Windows.Rect]::new(2400.25,1200,200,100)
+if((& $readThumb).jpeg -ne 'jpeg'){throw 'Missing thumbnail'}
+$script:shiftPreview=$true
+Assert-Stopped $readThumb '*Media moved*'
+$script:shiftPreview=$false
+if([NativeQQ]::gestures -or [PictureThumbnail]::captures -ne 2){throw 'Unexpected thumbnail action'}
+$script:mockList=[pscustomobject]@{Current=@{VerticallyScrollable=$true;VerticalScrollPercent=98.5}}
+$script:mockList | Add-Member ScriptMethod SetScrollPercent {
+ param($x,$y)
+ $this.Current.VerticalScrollPercent=$y
+ $script:seeks+=$y
+}
+$script:scrollCount=0
+$mockScroll=New-Object PSObject
+$mockScroll | Add-Member ScriptMethod ScrollIntoView {
+ $script:scrollCount++
+ $script:mockList.Current.VerticalScrollPercent=42
+ $script:img.Current.BoundingRectangle=[Windows.Rect]::new(2400.25,1200,200,100)
+ if($script:failScroll){throw 'mock scroll interrupted'}
+}
+$script:img=[pscustomobject]@{Current=@{BoundingRectangle=[Windows.Rect]::new(2400.25,-1000,200,100)}}
+$script:img | Add-Member ScriptMethod GetCurrentPattern {return $script:mockScroll}
+Assert-Stopped $readThumb '*outside message list*'
+if($script:scrollCount){throw 'Moved visible QQ'}
+[NativeQQ]::parked=$true
+$script:seeks=@()
+if((& $readThumb).jpeg -ne 'jpeg' -or $script:scrollCount -ne 1 -or ($script:seeks -join ',') -ne '98.5'){
+ throw 'Old thumbnail or restoration failed'
+}
+$script:img.Current.BoundingRectangle=[Windows.Rect]::new(2400.25,-1000,200,100)
+$script:failScroll=$true
+Assert-Stopped $readThumb '*mock scroll interrupted*'
+if($script:mockList.Current.VerticalScrollPercent -ne 98.5){throw 'Scroll failed without restoration'}
+$script:failScroll=$false
+function Find-Media {
+ if($script:mockList.Current.VerticalScrollPercent -eq 30){return $script:img}
+}
+$thumbReq.position=30
+$thumbReq.kind='video'
+$script:seeks=@()
+if((& $readThumb).jpeg -ne 'jpeg' -or ($script:seeks -join ',') -ne '30,98.5' -or [NativeQQ]::gestures){
+ throw 'Unloaded thumbnail page lookup or restoration failed'
+}
+$thumbReq.position=25
+Assert-Stopped $readThumb '*Media expired*'
+if($script:mockList.Current.VerticalScrollPercent -ne 98.5){throw 'Unloaded page left behind'}
+function Find-Media {return $script:img}
+[NativeQQ]::parked=$false
+'PASS: parked picture and video thumbnails, page seek, restoration after success and failure'
+$script:img=$originalImage
+$script:area=$originalArea
+'PASS: thumbnail bounds, clipped and moving images, no clicks'
 function Get-ViewerWindows {
  if($script:moving){$script:img.Current.BoundingRectangle.Left+=10}
  if([NativeQQ]::gestures){return 5}

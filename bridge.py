@@ -1,6 +1,6 @@
 """Shared QQ desktop bridge and local OneBot v11 adapter."""
 import hashlib, itertools, json, os, secrets, subprocess, sys, threading, time
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import contextmanager
@@ -21,6 +21,8 @@ class Message:
     row_id: str = ""
     pictures: tuple = ()
     videos: tuple = ()
+    item_id: str = ""
+    page_offset: float | None = None
 
     def same_media(self, row):
         return (self.pictures==tuple(row.get("pictures",()))
@@ -42,6 +44,11 @@ def matching_rows(previous, records, shared):
         same_row=bool(row_id and row_id==message.row_id)
         if not same_row and (row_id in shared or message.row_id in shared):
             return False  # A still-live row is aligned to a different occurrence.
+        old=message.display
+        if message.item_id and row.get("itemId"):
+            if message.item_id!=row["itemId"]: return False
+            if old["mine"]==row["mine"] and old.get("parts")==row.get("parts"):
+                continue
         preview=message.display.get("preview") or row.get("preview")
         if same_row and preview:
             # A placeholder can acquire its body on a later UIA read.
@@ -54,7 +61,6 @@ def matching_rows(previous, records, shared):
             elif not preview and not message.pictures and not message.videos:
                 anchors.add(message.raw)
             continue
-        old=message.display
         # Opening QQKit can change the sender label without changing the image.
         if (same_row and (message.pictures or message.videos) and same_media and old["mine"]==row["mine"]
                 and old["parts"]==row["parts"]):
@@ -73,7 +79,7 @@ def matching_rows(previous, records, shared):
     return len(anchors)>=required
 
 
-def merge_messages(previous, records, older):
+def merge_messages(previous, records, older, page_offset=None):
     """Align contiguous windows, including a page contained inside cached history."""
     if not records:
         return previous, []
@@ -104,6 +110,9 @@ def merge_messages(previous, records, older):
         if 0<=i<len(previous):
             prior=previous[i]
             changed=not prior.same_media(row)
+            if (prior.item_id and prior.item_id==row.get("itemId") and prior.display["mine"]==row["mine"]
+                    and prior.display.get("parts")==row.get("parts")):
+                changed=False
             msg=Message(next(ids) if changed else prior.id,prior.time,row["raw"],display,0)
         else:
             msg=Message(next(ids),int(time.time()),row["raw"],display,0)
@@ -112,6 +121,9 @@ def merge_messages(previous, records, older):
         msg.size=len(msg.row_id)+len(msg.raw.encode())+sum(len(t.encode()) for t in display.values() if isinstance(t,str))
         if row.get("pictures") or row.get("videos"):
             msg.pictures=tuple(row.get("pictures",()))
+            msg.item_id=row.get("itemId","")
+            msg.page_offset=page_offset
+            msg.size+=len(msg.item_id)
             msg.videos=tuple(row.get("videos",()))
             display["parts"]=row["parts"]
             msg.size+=sum(map(len,msg.pictures+msg.videos))+len(json.dumps(display["parts"]))
@@ -188,7 +200,9 @@ class Bridge:
         self.lock=threading.RLock()
         self.clients=set()
         self.history={}
+        self.thumbnails=OrderedDict()
         self.names={}
+        self.unread={}
         self.session=None
         self.current=None
         self.error=""
@@ -199,7 +213,22 @@ class Bridge:
         self.payload=0
         self.empty=set()
 
-    def remember_contacts(self, rows, position, *, active=None, prepend=False):
+    def update_unread(self, rows, unread):
+        # Counts are aligned with this read's rows, never with the sorted client list.
+        if not isinstance(unread,list) or len(unread)!=len(rows):
+            return
+        occurrences=Counter(rows)
+        for name,count in zip(rows,unread):
+            key=uid(name)
+            if (occurrences[name]!=1 or self.names.get(key)!=name
+                    or type(count) is not int or count<0):
+                continue
+            if count:
+                self.unread[key]=count
+            else:
+                self.unread.pop(key,None)
+
+    def remember_contacts(self, rows, position, *, active=None, prepend=False, unread=None):
         counts=Counter(rows)
         page={uid(n):n for n,count in counts.items() if n.strip() and count==1}
         for n,count in counts.items():
@@ -217,6 +246,8 @@ class Bridge:
             victim=next(k for k in reversed(self.names) if k!=active)
             del self.names[victim]
         self.positions={k:v for k,v in self.positions.items() if k in self.names}
+        self.unread={k:v for k,v in self.unread.items() if k in self.names}
+        self.update_unread(rows,unread)
         self.empty.intersection_update(self.names)
         for k in list(self.history):
             if k not in self.names:
@@ -233,7 +264,8 @@ class Bridge:
                     before=direction=="previous"
                     position=self.first if before else self.last
                     page=self.worker(**req,position=position or 0)
-                    self.remember_contacts(page["rows"],page["position"],active=k,prepend=before)
+                    self.remember_contacts(page["rows"],page["position"],active=k,prepend=before,
+                                           unread=page.get("unread"))
                     if k not in self.names:
                         self.current=None
                         raise RuntimeError("Select a unique chat in recent list")
@@ -250,6 +282,7 @@ class Bridge:
                         raise
                     if (s.get("unchanged") and s["session"]==self.session
                             and s["title"]==self.names[self.current]):
+                        self.update_unread(s.get("rows",[]),s.get("unread"))
                         return []
                     self.current=None
                     if s.get("unchanged"): raise RuntimeError("Chat changed")
@@ -260,13 +293,13 @@ class Bridge:
             if self.session!=s["session"]: raise RuntimeError("QQ restarted. Restart bridge.")
             n=s["title"]
             k=uid(n)
-            self.visible=self.remember_contacts(s["rows"],s.get("position"),active=k)
+            self.visible=self.remember_contacts(s["rows"],s.get("position"),active=k,unread=s.get("unread"))
             if self.names.get(k)!=n: raise RuntimeError("Select a unique chat in recent list")
             self.offset=s.get("offset")
             records=s["messages"]
             previous=self.history.get(k,[])
             older=direction=="older" or (not direction and self.offset is not None and 0<=self.offset<99.99999)
-            messages,fresh=merge_messages(previous,records,older)
+            messages,fresh=merge_messages(previous,records,older,self.offset)
             incremental=k in self.history and (k in self.empty or not previous or len(fresh)<len(records))
             if records: self.empty.discard(k)
             else: self.empty.add(k)
@@ -297,9 +330,9 @@ class Bridge:
             key = self.current
             return [m.onebot(key, self.names[key]) for m in fresh]
 
-    def view_media(self, key, message_id, index, kind):
+    def view_media(self, key, message_id, index, kind, *, thumbnail=False):
         with self.lock:
-            if (kind not in ("picture","video") or key is None or key!=self.current or type(message_id) is not int
+            if (kind not in ("picture","video") or type(key) is not int or key!=self.current or type(message_id) is not int
                     or type(index) is not int):
                 raise ValueError("Invalid media request")
             msg=next((m for m in self.history.get(key,()) if m.id==message_id),None)
@@ -308,9 +341,26 @@ class Bridge:
             items=msg.videos if kind=="video" else msg.pictures
             if not 0<=index<len(items):
                 raise ValueError("Media unavailable")
-            return self.worker(op=kind,title=self.names[key],session=self.session,
-                               rowId=msg.row_id,mediaId=items[index],index=index,
-                               parts=msg.display["parts"],mine=msg.display["mine"])
+            request=dict(title=self.names[key],session=self.session,
+                         rowId=msg.row_id,mediaId=items[index],index=index,
+                         parts=msg.display["parts"],mine=msg.display["mine"])
+            if not thumbnail:
+                return self.worker(op=kind,**request)
+            request.update(op="thumbnail",kind=kind)
+            if not msg.item_id:
+                return self.worker(**request)
+            # Only reuse thumbnails requested in this session for an exact history entry.
+            cache_key=(self.session,key,msg.id,msg.item_id,kind,index)
+            if cache_key in self.thumbnails:
+                self.thumbnails.move_to_end(cache_key)
+                return dict(jpeg=self.thumbnails[cache_key])
+            result=self.worker(**request,itemId=msg.item_id,position=msg.page_offset)
+            jpeg=result.get("jpeg")
+            if isinstance(jpeg,str) and 0<len(jpeg)<=256*1024:
+                self.thumbnails[cache_key]=jpeg
+                if len(self.thumbnails)>32:
+                    self.thumbnails.popitem(last=False)
+            return result
 
     def send_attachment(self, key, kind, path, source="picker", text="", additional=()):
         """Only the local client supplies a staged file, never a OneBot path."""

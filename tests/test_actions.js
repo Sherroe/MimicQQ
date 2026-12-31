@@ -11,14 +11,18 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    page.setDefaultTimeout(3500);
    const errors=[];
    page.on('pageerror',err=>errors.push(err.message));
-   let current=1,sends=0,opens=0,count=0;
+   let current=1,sends=0,opens=0,count=0,unread=0;
    const pictures=[],videos=[],attachments=[],batches=[];
+   const thumbnails=[];
+   let jpeg,releasePreview,historyEnabled=false,finishPage;
    const state=id=>({
-     current,selected:id,caption:'MimicQQ test',pages:[],error:'',
-     chats:[{id:1,name:'First'},{id:2,name:'Second'}],
+     current,selected:id,caption:'MimicQQ test',pages:historyEnabled?['older']:[],error:'',
+     chats:[{id:1,name:'First',unread:0},{id:2,name:'Second'.repeat(15),unread}],
      messages:[{id,text:'cached '+id},{id:9,text:'mixed',parts:[0,'mixed',1]},
        {id:10,text:'[图片]'},{id:11,text:'',badge:'LV.12 群主',sender:'Video author',parts:[{video:0}]},{id:12,text:'[视频]'},
        {id:13,text:'[未识别消息]',preview:true},{id:14,text:'[文件] <test>.txt',preview:true},
+       ...(historyEnabled?[{id:15,text:'[文件] clip.mp4 3 MB',stamp:'12:35',sender:'群昵称',
+         preview:true,parts:['[文件]',{video:0},'clip.mp4','3 MB']}]:[]),
        ...Array.from({length:id===1?count:0},
        (_,i)=>({id:50+i,mine:true,text:'repeat',badge:'LV.8 成员',sender:i?'长昵称'.repeat(36):'我'}))]
    });
@@ -41,6 +45,15 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
      }
      if(url.pathname==='/api'){
        const {id,op}=route.request().postDataJSON();
+       if(op==='page'){
+         await new Promise(resolve=>finishPage=resolve);
+         return route.fulfill({json:state(id)});
+       }
+       if(op==='thumbnail'){
+         thumbnails.push(route.request().postDataJSON());
+         if(thumbnails.length===1)await new Promise(resolve=>releasePreview=resolve);
+         return route.fulfill({json:thumbnails.length===3?{ok:false}:{ok:true,jpeg}});
+       }
        if(op==='video'){
          videos.push(route.request().postDataJSON());
          return route.fulfill({json:{ok:true}});
@@ -80,9 +93,31 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
      assert.match(await page.textContent('#feedbackText'),expected);
    };
    await ready();
+   const badge=page.locator('#chats [data-key="2"] .unread');
+   assert.equal(await page.locator('#chats .unread').count(),0);
+   await page.fill('#input','keep draft');
+   unread=3;
+   await badge.waitFor({state:'visible'});
+   assert.equal(await badge.textContent(),'3');
+   assert(await page.locator('#input').evaluate(el=>document.activeElement===el));
+   assert.equal(await page.inputValue('#input'),'keep draft');
+   await feedback(/^$/);
+   unread=130;
+   await page.waitForFunction(()=>document.querySelector('#chats .unread')?.textContent==='99+');
+   assert(await badge.evaluate(el=>{
+     const row=el.parentElement.getBoundingClientRect(),box=el.getBoundingClientRect();
+     const name=el.previousElementSibling;
+     return box.right<row.right&&row.right-box.right<15&&name.scrollWidth>name.clientWidth&&
+       name.getBoundingClientRect().right<box.left&&el.clientWidth===el.scrollWidth;
+   }));
    await page.keyboard.press('Control+k');
    assert.equal(await page.textContent('dialog[open] #heading'),'搜索聊天');
+   assert.equal(await page.textContent('dialog[open] .unread'),'99+');
    await page.keyboard.press('Escape');
+   unread=0;
+   await badge.waitFor({state:'detached'});
+   assert.equal(opens,0);
+   await feedback(/^$/);
    await page.click('#logo');
    assert.equal(await page.textContent('dialog[open] #heading'),'MimicQQ · 拟态QQ');
    await page.click('#close');
@@ -158,7 +193,50 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    assert.equal(await page.locator('article[data-key="14"] .body').textContent(),'[文件] <test>.txt');
    assert.equal(await page.locator('article[data-key="14"] .body button').count(),0);
    assert.deepEqual(await page.locator('.picture').allTextContents(),['[图片]','[图片]']);
+   const preview=page.locator('#mediaPreview');
+   const photos=page.locator('.picture');
+   jpeg=await page.evaluate(()=>{
+     const c=document.createElement('canvas');
+     c.width=160;c.height=320;
+     const g=c.getContext('2d');
+     g.fillStyle='red';g.fillRect(0,0,160,320);
+     return c.toDataURL('image/jpeg').split(',')[1];
+   });
+   assert.equal(await page.locator('#thread canvas,#thread img').count(),0);
+   assert(await preview.isHidden());
+   await photos.first().hover();
+   await page.mouse.move(2,2);
+   await sleep(470);
+   assert.equal(thumbnails.length,0);
+   await photos.first().hover();
+   for(let n=0;n<40&&!releasePreview;n++)await sleep(50);
+   assert(releasePreview);
+   await page.mouse.move(2,2);
+   releasePreview();
+   await sleep(150);
+   assert(await preview.isHidden());
+   await photos.nth(1).hover();
+   await preview.waitFor({state:'visible'});
+   assert.deepEqual(thumbnails,[0,1].map(index=>({op:'thumbnail',kind:'picture',id:1,message:9,index})));
+   assert.equal(pictures.length,0);
+   assert(await preview.evaluate(c=>{
+     const r=c.getBoundingClientRect();
+     return c.getContext('2d').getImageData(1,1,1,1).data[0]>240&&
+       r.left>=0&&r.right<=innerWidth&&r.bottom<=innerHeight&&r.top>=0&&
+       Math.abs((r.width-6)/(r.height-6)-0.5)<0.01&&getComputedStyle(c).pointerEvents==='none';
+   }));
+   await page.mouse.move(2,2);
+   assert(await preview.isHidden());
+   assert.equal(await preview.evaluate(c=>c.width),0);
+   await photos.first().hover();
+   await sleep(540);
+   assert.equal(thumbnails.length,3);
+   assert(await preview.isHidden());
+   await feedback(/^$/);
+   await photos.nth(1).hover();
+   await preview.waitFor({state:'visible'});
    await page.locator('.picture').nth(1).click();
+   assert(await preview.isHidden());
    await ready();
    assert.deepEqual(pictures,[{op:'picture',id:1,message:9,index:1}]);
    await feedback(/图片已过期/);
@@ -180,7 +258,24 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    });
    assert.deepEqual(author,{badge:'LV.12 群主',sizes:['12px','14px'],sameLine:true,aboveBody:true});
    assert.equal(videos.length,0);
+   await page.locator('button.video').hover();
+   await page.mouse.move(2,2);
+   await sleep(450);
+   assert.equal(thumbnails.length,4);
+   await page.locator('button.video').hover();
+   await preview.waitFor({state:'visible'});
+   assert.deepEqual(thumbnails[4],{op:'thumbnail',kind:'video',id:1,message:11,index:0});
+   assert.equal(await page.locator('button.video').textContent(),'[视频]');
+   assert.equal(await page.locator('video').count(),0);
+   assert.equal(pictures.length,2);
+   assert.equal(videos.length,0);
+   await page.mouse.move(2,2);
+   assert(await preview.isHidden());
+   await page.locator('button.video').hover();
+   await preview.waitFor({state:'visible'});
+   assert.equal(videos.length,0);
    await page.locator('button.video').click();
+   assert(await preview.isHidden());
    await ready();
    assert.deepEqual(videos,[{op:'video',id:1,message:11,index:0}]);
    assert.equal(await page.inputValue('#input'),'');
@@ -279,6 +374,23 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
    assert.equal(await page.inputValue('#input'),'uncertain');
    assert.equal(sends,3);
    assert.equal(opens,3);
+   historyEnabled=true;
+   const fileVideo=page.locator('article[data-key="15"]');
+   await fileVideo.waitFor();
+   assert.equal(await fileVideo.locator('.sender').textContent(),'群昵称');
+   assert.equal(await fileVideo.locator('button.video').count(),1);
+   assert.equal(await fileVideo.locator('.body').textContent(),'[文件] [视频] clip.mp4 3 MB');
+   await page.click('#thread [data-page="older"]');
+   await page.waitForSelector('#scroll[aria-busy="true"]');
+   await photos.first().hover();
+   await sleep(530);
+   assert.equal(thumbnails.length,6);
+   finishPage();
+   await preview.waitFor({state:'visible'});
+   assert.equal(thumbnails.length,7);
+   await page.mouse.move(2,2);
+   assert(await preview.isHidden());
+   assert.equal(pictures.length,2);
    assert.deepEqual(errors,[]);
    console.log('PASS: manual dialogs, inline errors, copy feedback, multi-image picker and paste, removal, limits, drafts, repeated picture, video, cached switch, echoes and failures');
  }finally{await browser.close()}

@@ -35,6 +35,24 @@ Wait-ChatTitle $expected
 if($script:count -ne 3){throw 'Accepted a partial title'}
 'PASS: segmented names, metadata boundary, exact title after reload'
 
+$walker | Add-Member ScriptMethod GetLastChild {param($node) $node.Last}
+$walker | Add-Member ScriptMethod GetFirstChild {param($node) $node.Child}
+$number=@{Current=@{Name='8'}}
+$pill=@{Current=@{ClassName='q-badge-sub q-badge-num q-badge__grey'};Child=@{Child=$number;Current=@{Name=''}}}
+$wrap=@{Current=@{Name='6条未读'};Child=$pill}
+$info=@{Last=$wrap}
+if((Get-RecentUnread $info $walker) -ne 8){throw 'Stale accessible count replaced the displayed number'}
+$number.Current.Name='99+'
+if((Get-RecentUnread $info $walker) -ne 100){throw 'Lost capped badge'}
+$number.Current.Name=''
+if((Get-RecentUnread $info $walker) -ne 6){throw 'Accessible count fallback missing'}
+$wrap.Current.Name=''
+if((Get-RecentUnread $info $walker) -ne -1){throw 'Unknown count cleared the badge'}
+$pill.Current.ClassName='summary-main text-ellipsis'
+$pill.Current.Name='123'
+if((Get-RecentUnread $info $walker) -ne 0){throw 'Numeric summary mistaken for unread count'}
+'PASS: recent unread number, 99+, fallback and numeric summary'
+
 function New-TestNode($type,$name,$class){
  return @{Cached=@{ControlType=$type;Name=$name;ClassName=$class}}
 }
@@ -103,6 +121,27 @@ Invoke-Expression $source.Substring($start,$source.IndexOf('function Get-ViewerW
 function Get-Nodes {return ,$script:children}
 $request=@{rowId='42,3';parts=$mixed.parts;mine=$mixed.mine;op='picture';mediaId='42,2';index=1}
 if((Find-Media @($message) $request) -ne $second){throw 'Wrong picture'}
+$request.op='thumbnail'
+$request.kind='picture'
+if((Find-Media @($message) $request) -ne $second){throw 'Wrong thumbnail target'}
+$item=New-TestNode $group '' 'ml-item'
+$item.Cached.AutomationId='1234567890123456789'
+$item.Current=$item.Cached
+$message | Add-Member NoteProperty Parent $item
+$identified=Get-MessageRow $children $walker $message
+if($identified.itemId -cne $item.Cached.AutomationId){throw 'Lost outer message ID'}
+$rebuilt=$request.Clone()
+$rebuilt.itemId=$identified.itemId
+$rebuilt.rowId='expired'
+$rebuilt.mediaId='expired'
+if((Find-Media @($item,$message) $rebuilt) -ne $second){throw 'Rebuilt thumbnail target lost'}
+if((Find-Media @($message) $rebuilt)){throw 'Used a row with no matching item'}
+try{Find-Media @($item,$message,$item,$message) $rebuilt;throw 'Ambiguous message accepted'}
+catch{if($_.Exception.Message -ne 'Media expired'){throw}}
+$rebuilt.op='picture'
+try{Find-Media @($item,$message) $rebuilt;throw 'Relaxed viewer gesture validation'}
+catch{if($_.Exception.Message -ne 'Media expired'){throw}}
+$request.op='picture'
 foreach($bad in @(@{rowId='gone'},@{index=0},@{parts=@(0,'changed',1)},@{mediaId='gone'},
                   @{parts=@('0','12:45 LV.7 hello',1)},@{mine=(!$mixed.mine)})){
  $stale=$request.Clone()
@@ -142,6 +181,16 @@ $request=ConvertFrom-Json (ConvertTo-Json -Depth 5 -Compress -InputObject @{
  rowId='42,3';parts=$video.parts;mine=$video.mine;op='video';mediaId='42,9';index=0
 })
 if((Find-Media $message $request) -ne $preview){throw 'Wrong video'}
+$videoRow=Get-MessageRow $children -row $message
+if($videoRow.itemId -cne $item.Cached.AutomationId){throw 'Lost video history ID'}
+$thumb=@{op='thumbnail';kind='video';index=0;rowId='42,3';mediaId='42,9';parts=$video.parts;mine=$video.mine}
+if((Find-Media $message $thumb) -ne $preview){throw 'Wrong video cover'}
+$thumb.itemId=$videoRow.itemId
+$thumb.rowId=$thumb.mediaId='rebuilt'
+if((Find-Media @($item,$message) $thumb) -ne $preview){throw 'Lost older video cover'}
+$thumb.kind='picture'
+try{Find-Media @($item,$message) $thumb;throw 'Used video as picture thumbnail'}
+catch{if($_.Exception.Message -ne 'Media expired'){throw}}
 $others=New-TestNode $group '' 'message-container message-container--others'
 $avatar=New-TestNode $group '头像昵称' 'avatar-span'
 $children=@($others,$avatar,$cover,$mask)
@@ -153,6 +202,23 @@ $header=Get-MessageRow @($groupRow[0],$groupRow[1],$others,$avatar,$groupRow[3],
 if($header.sender -cne 'A' -or $header.badge -cne 'LV.12' -or $header.stamp -cne '12:35'){
  throw 'Explicit video metadata lost'
 }
+# QQ puts file-message on the outer container, ahead of the avatar.
+$fileOuter=New-TestNode $group '' 'message-container message-container--others file-message'
+$fileAvatar=New-TestNode $group '群昵称' 'avatar-span'
+$fileAvatar.Parent=$fileOuter
+$fileBody=New-TestNode $group '' 'message-content__wrapper'
+$fileVideo=New-TestPicture 10
+$fileVideo.Cached.ClassName='msg-preview msg-preview--video file-element'
+$filenameText=New-TestNode $text 'clip.mp4' ''
+$fileRow=Get-MessageRow @($groupRow[0],$groupRow[1],$fileOuter,$fileAvatar,$fileBody,$fileVideo,$filenameText)
+if($fileRow.sender -cne '群昵称' -or $fileRow.stamp -cne '12:35' -or $fileRow.mine -or
+   $fileRow.parts[0] -cne '[文件]' -or $fileRow.parts[1].video -ne 0 -or $fileRow.parts[2] -cne 'clip.mp4' -or
+   $fileRow.videos.Count -ne 1 -or $fileRow.videos[0] -cne '42,10'){throw 'Missing file-video sender or content'}
+if((Get-MessageRow @($fileOuter,$fileAvatar,$groupRow[5],$fileVideo)).sender -cne 'A'){throw 'Avatar replaced explicit name'}
+$nested=New-TestNode $group 'nested' 'avatar-span'
+$nested.Parent=$fileBody
+if((Get-MessageRow @($fileOuter,$fileBody,$nested,$fileVideo)).sender){throw 'Nested file avatar became sender'}
+'PASS: file-video header, explicit name priority and nested avatar exclusion'
 if((Get-MessageRow @($groupRow[2],$avatar,$cover)).sender){throw 'Self avatar used as sender'}
 if((Get-MessageRow @($others,$avatar,$avatar,$cover)).sender){throw 'Ambiguous avatars'}
 if((Get-MessageRow @($others,$groupRow[7],$avatar,$cover)).sender){throw 'Nested avatar used as sender'}

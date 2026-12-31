@@ -60,6 +60,24 @@ class Paging(unittest.TestCase):
         self.assertEqual(self.texts(),list('1234566'))
         self.assertEqual(self.b.payload,14)
 
+    def test_thumbnail_seeks_recorded_page_and_never_substitutes_a_similar_image(self):
+        def photo(number):
+            return dict(raw='[图片]',text='',stamp='',sender='',badge='',mine=False,
+                        rowId='row'+number,pictures=['pic'+number],parts=[0],
+                        itemId='100000000000000000'+number)
+        initial=self.worker('read')
+        initial.update(offset=23.5,messages=[photo('1'),photo('2')])
+        latest=self.worker('read')
+        with patch.object(self.b,'worker',side_effect=[initial,latest,dict(jpeg='first'),dict(jpeg='second')]) as worker:
+            photos=self.request()['messages']
+            self.request('latest')
+            for msg in photos:
+                result=self.client.request(dict(op='thumbnail',id=self.key,message=msg['id'],index=0))
+                self.assertTrue(result['ok'])
+                self.assertEqual(worker.call_args.kwargs['position'],23.5)
+            self.assertEqual(worker.call_count,4)
+            self.assertNotEqual(worker.call_args_list[2].kwargs['itemId'],worker.call_args_list[3].kwargs['itemId'])
+
     def test_partial_names_and_rebuilt_picture_in_overlapping_pages(self):
         # Three partial views and three full ones used to accumulate 71 rows.
         def page(first,last,short,photo):
@@ -113,6 +131,17 @@ class Paging(unittest.TestCase):
         saved,_=bridge.merge_messages([], [line('A','x'),a,line('A','y')],False)
         saved,_=bridge.merge_messages(saved,[line('A','x'),line('B'),line('A','y')],False)
         self.assertEqual(len(saved),6)
+
+    def test_unread_survives_paging_until_qq_reports_read(self):
+        self.request()
+        with patch.object(self.b,'worker',return_value=dict(rows=['B','C'],unread=[4,9],position=100)):
+            self.request('contacts')
+        self.assertEqual(self.b.unread,{bridge.uid('B'):4,bridge.uid('C'):9})
+        with patch.object(self.b,'worker',return_value=self.worker('read')|dict(unread=[0,0])):
+            self.request()
+        self.assertEqual(self.b.unread,{bridge.uid('C'):9})
+        self.b.remember_contacts(['C','C'],0,unread=[1,8])
+        self.assertEqual(self.b.unread,{})
 
     def test_cached_contact_open_and_recheck(self):
         self.request()

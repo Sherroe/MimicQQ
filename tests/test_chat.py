@@ -148,6 +148,42 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(first[-2]["id"],rebuilt[-2]["id"])
         self.assertFalse(self.client.request(action)["ok"])
 
+    def test_thumbnail_uses_live_picture_only(self):
+        self.fake.messages=[dict(self.fake.row(""),raw="[图片][图片]",rowId="r",
+                                 pictures=["first","second"],parts=[0,1])]
+        row=self.client.request(dict(op="state"))["messages"][0]
+        action=dict(op="thumbnail",id=uid("A"),message=row["id"],index=1)
+        with patch.object(self.bridge,"worker",return_value=dict(jpeg="test",extra="private")) as worker:
+            for bad in (dict(id=uid("B")),dict(index=-1),dict(index=2),dict(index=True),dict(message=-1)):
+                self.assertEqual(self.client.request(action|bad),dict(ok=False))
+            worker.assert_not_called()
+            self.assertEqual(self.client.request(action),dict(ok=True,jpeg="test"))
+            worker.assert_called_once_with(op="thumbnail",kind="picture",title="A",session="1",rowId="r",
+                                           mediaId="second",index=1,parts=[0,1],mine=False)
+            worker.side_effect=RuntimeError("Media moved")
+            self.assertEqual(self.client.request(action),dict(ok=False))
+        self.assertNotIn("jpeg",self.client.request(dict(op="state"))["messages"][0])
+
+    def test_old_thumbnail_after_rebuild_and_page_change(self):
+        item="1234567890123456789"
+        image=dict(self.fake.row(""),raw="[图片]",rowId="r",pictures=["pic"],parts=[0],itemId=item)
+        self.fake.messages=[image]
+        row=self.client.request(dict(op="state"))["messages"][0]
+        self.assertNotIn("itemId",row)
+        action=dict(op="thumbnail",id=uid("A"),message=row["id"],index=0)
+        with patch.object(self.bridge,"worker",return_value=dict(jpeg="cached")) as worker:
+            self.assertEqual(self.client.request(action),dict(ok=True,jpeg="cached"))
+            self.assertEqual(worker.call_args.kwargs["itemId"],item)
+        image.update(rowId="new",pictures=["rebuilt"])
+        self.assertEqual(self.client.request(dict(op="state"))["messages"],[row])
+        self.fake.messages=[self.fake.row("newer")]
+        self.client.request(dict(op="state"))
+        with patch.object(self.bridge,"worker") as worker:
+            self.assertEqual(self.client.request(action),dict(ok=True,jpeg="cached"))
+            worker.assert_not_called()
+        self.bridge.history[uid("A")].clear()
+        self.assertEqual(self.client.request(action),dict(ok=False))
+
     def test_reopen_same_picture_after_label_change(self):
         row=dict(self.fake.row("",sender="member"),raw="member [图片]",
                  rowId="r",pictures=["pic"],parts=[0])
@@ -164,6 +200,34 @@ class Tests(unittest.TestCase):
             self.assertTrue(self.client.request(action)["ok"])
             self.assertEqual(worker.call_args,before)
 
+    def test_video_cover_and_picture_with_same_index(self):
+        parts=[0,{"video":0}]
+        row=dict(self.fake.row(""),raw="[图片][视频]",rowId="mixed",itemId="1234567890123456789",
+                 pictures=["p"],videos=["v"],parts=parts)
+        self.fake.messages=[row]
+        message=self.client.request(dict(op="state"))["messages"][0]
+        action=dict(op="thumbnail",id=uid("A"),message=message["id"],index=0)
+        with patch.object(self.bridge,"worker",side_effect=[dict(jpeg="image"),dict(jpeg="cover")]) as worker:
+            for bad in (dict(kind="unknown"),dict(kind="video",index=1)):
+                self.assertEqual(self.client.request(action|bad),dict(ok=False))
+            for kind,media,jpeg in [("picture","p","image"),("video","v","cover")]:
+                self.assertEqual(self.client.request(action|dict(kind=kind)),dict(ok=True,jpeg=jpeg))
+                worker.assert_called_with(op="thumbnail",kind=kind,mediaId=media,index=0,rowId="mixed",
+                    itemId=row["itemId"],position=None,session="1",title="A",parts=parts,mine=False)
+            self.assertEqual(self.client.request(action|dict(kind="video")),dict(ok=True,jpeg="cover"))
+            self.assertEqual(worker.call_count,2)
+
+    def test_file_video_sender_updates_without_duplicate_message(self):
+        parts=["[文件]",{"video":0},"clip.mp4","3 MB"]
+        row=dict(self.fake.row("[文件] clip.mp4 3 MB",stamp="12:35"),rowId="r",
+                 itemId="1234567890123456789",videos=["v"],preview=True,parts=parts)
+        self.fake.messages=[row]
+        first=self.client.request(dict(op="state"))["messages"][0]
+        row["sender"]="群昵称"
+        messages=self.client.request(dict(op="state"))["messages"]
+        self.assertEqual(messages,[dict(first,sender="群昵称")])
+        self.assertEqual(messages[0]["parts"],parts)
+
     def test_video_placeholder_and_open(self):
         row=dict(self.fake.row(""),raw="[视频]",rowId="row",videos=["v1"],parts=[{"video":0}])
         self.fake.messages=[row]
@@ -175,6 +239,10 @@ class Tests(unittest.TestCase):
         updated=self.client.request(dict(op="state"))["messages"]
         self.assertEqual(updated,[dict(first,sender="Video author")])
         action=dict(op="video",id=uid("A"),message=first["id"],index=0)
+        with patch.object(self.bridge,"worker",side_effect=RuntimeError("Media expired")) as worker:
+            self.assertEqual(self.client.request(action|dict(op="thumbnail",kind="video")),dict(ok=False))
+            worker.assert_called_once_with(op="thumbnail",kind="video",title="A",session="1",rowId="row",
+                mediaId="v1",index=0,parts=[{"video":0}],mine=False)
         with patch.object(self.bridge,"worker",return_value={"opened":True}) as worker:
             for bad in [dict(op="picture"),dict(index=1),dict(id=uid("B"))]:
                 self.assertFalse(self.client.request(action|bad)["ok"])
@@ -224,6 +292,21 @@ class Tests(unittest.TestCase):
         self.assertTrue(opened["ok"])
         self.assertEqual(self.fake.calls, ["open"])
         self.assertFalse(self.client.interactive.is_set())
+
+    def test_unread_changes_during_idle_poll(self):
+        reply=self.fake("read")
+        reply["unread"]=[0,5,23,42]
+        with patch.object(self.bridge,"worker",return_value=reply):
+            initial=self.client.request(dict(op="state"))
+        def counts(state):
+            return {c["name"]:c["unread"] for c in state["chats"]}
+        self.assertEqual(counts(initial),{"A":0,"B":5})
+        idle=dict(unchanged=True,session="1",title="A",rows=["B","A"])
+        for unread,expected in [([100,0],100),([100,0],100),([-1,0],100),([1],100),([0,0],0)]:
+            with patch.object(self.bridge,"worker",return_value=idle|dict(unread=unread)):
+                state=self.client.request(dict(op="state",background=True))
+            self.assertEqual(state["messages"],initial["messages"])
+            self.assertEqual(counts(state),{"A":0,"B":expected})
 
     def test_idle_poll_only_reuses_matching_chat(self):
         initial = self.client.request(dict(op="state"))

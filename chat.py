@@ -126,7 +126,7 @@ class Client:
             if b.offset>0: pages.append("older")
             if b.offset<99.99999: pages.extend(("newer","latest"))
         return dict(caption=self.caption, current=b.current,
-                    chats=[dict(id=k, name=n) for k,n in b.names.items()],
+                    chats=[dict(id=k, name=n, unread=b.unread.get(k,0)) for k,n in b.names.items()],
                     selected=key, error=problem, pages=pages,
                     messages=[dict(id=m.id, **m.display) for m in messages])
 
@@ -160,6 +160,17 @@ class Client:
                 if direction not in ("contacts","previous") and key!=b.current:
                     raise ValueError
                 return self.state(key,direction)
+            if action=="thumbnail":
+                if self.interactive.is_set():
+                    return dict(ok=False)
+                try:
+                    result=b.view_media(key,data["message"],data["index"],data.get("kind","picture"),thumbnail=True)
+                except (ValueError, RuntimeError):
+                    return dict(ok=False)
+                jpeg=result.get("jpeg")
+                if not isinstance(jpeg,str) or not jpeg or len(jpeg)>256*1024:
+                    return dict(ok=False)
+                return dict(ok=True,jpeg=jpeg)
             if action in ("picture","video"):
                 label="视频" if action=="video" else "图片"
                 try:

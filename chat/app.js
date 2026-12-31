@@ -104,6 +104,7 @@ function briefError(text=''){
 $('dismissFeedback').onclick=()=>{sendProblems.delete(selected);updateFeedback()};
 const dialog=document.querySelector('dialog');
 function modal(title,...children){
+ hidePreview();
  $('heading').textContent=title;
  $('content').replaceChildren(...children);
  if(!dialog.open)dialog.showModal();
@@ -142,6 +143,11 @@ function row(c){
  b.title=c.name;
  b.dataset.key=c.id;
  b.append(node('span',c.name));
+ if(Number.isInteger(c.unread)&&c.unread>0){
+   const count=c.unread>99?'99+':String(c.unread);
+   b.append(node('span',count,'unread'));
+   b.setAttribute('aria-label',c.name+'，'+(c.unread>99?'超过 99':count)+' 条未读消息');
+ }
  if(details(c.id).type===1)b.prepend(icon('people'));
  return b;
 }
@@ -346,7 +352,64 @@ function insert(t){
 }
 $('plus').onclick=()=>menu($('plus'),['收到，谢谢！','好的，稍等一下。','我晚点回复你。'].map(t=>[t,()=>insert(t)]));
 $('emoji').onclick=()=>menu($('emoji'),[...'😀😂😊🥹🤔👍👏🙌🙏👋🎉✨🔥🌿☕'].map(t=>[t,()=>insert(t)]),true);
+const preview=$('mediaPreview');
+let hover;
+function hidePreview(){
+ if(!hover)return;
+ clearTimeout(hover.timer);
+ hover=null;
+ preview.hidden=true;
+ preview.width=0;
+}
+function positionPreview(button){
+ const r=button.getBoundingClientRect(),w=preview.offsetWidth,h=preview.offsetHeight;
+ const gap=10;
+ let x=r.right+gap,y=(r.top+r.bottom-h)/2;
+ if(x+w>innerWidth-gap){
+   x=r.left-gap-w;
+   if(x<gap){
+     x=(r.left+r.right-w)/2;
+     y=r.top>=h+2*gap?r.top-gap-h:r.bottom+gap;
+   }
+ }
+ preview.style.left=Math.max(gap,Math.min(x,innerWidth-w-gap))+'px';
+ preview.style.top=Math.max(gap,Math.min(y,innerHeight-h-gap))+'px';
+}
+function schedulePreview(button,kind,message,index){
+ hidePreview();
+ const id=selected,request=hover={};
+ const active=()=>hover===request&&selected===id&&editable()&&!dialog.open&&
+   document.hasFocus()&&button.isConnected&&button.matches(':hover');
+ request.timer=setTimeout(async function fetchPreview(){
+   if(!active())return;
+   // Don't lose a stationary hover while QQ is still fetching the previous page.
+   if(paging){request.timer=setTimeout(fetchPreview,100);return}
+   try{
+     const result=await api({op:'thumbnail',kind,id,message,index});
+     if(!active()||!result.ok)return;
+     const bytes=Uint8Array.from(atob(result.jpeg),c=>c.charCodeAt(0));
+     const bitmap=await createImageBitmap(new Blob([bytes],{type:'image/jpeg'}));
+     try{
+       if(!active())return;
+       preview.width=bitmap.width;
+       preview.height=bitmap.height;
+       preview.getContext('2d').drawImage(bitmap,0,0);
+       preview.hidden=false;
+       positionPreview(button);
+     }finally{bitmap.close()}
+   }catch{
+     // Unavailable or stale previews leave the ordinary clickable label intact.
+     if(hover===request)hidePreview();
+   }
+ },400);
+}
+for(const event of ['blur','resize','pagehide'])window.addEventListener(event,hidePreview);
+document.addEventListener('scroll',hidePreview,true);
+document.addEventListener('pointerdown',hidePreview,true);
+document.addEventListener('visibilitychange',hidePreview);
+document.addEventListener('keydown',hidePreview);
 async function viewMedia(op,message,index){
+ hidePreview();
  if(busy||paging)return;
  if(!editable())return briefError('请先在 QQ 中打开当前会话。');
  briefError();
@@ -380,7 +443,11 @@ function message(m){
      if(!Number.isInteger(index)||index<0)continue;
      const media=button(video?'[视频]':'[图片]',()=>viewMedia(kind,m.id,index));
      media.className=kind;
-     media.title=video?'用 QQ 播放，可能先下载并发出声音':'用 QQ 图片查看器打开';
+     media.setAttribute('aria-label',video?'[视频] 点击用 QQ 播放，可能先下载并发出声音':'[图片] 用 QQ 图片查看器打开');
+     media.onpointerenter=e=>{
+       if(e.pointerType==='mouse'&&!e.buttons)schedulePreview(media,kind,m.id,index);
+     };
+     media.onpointerleave=hidePreview;
      body.append(media);
    }
    el.append(body);
@@ -404,6 +471,7 @@ function render(){
  const pending=outbox.filter(m=>m.chat===selected);
  const messages=[...(cache.get(selected)||[]),...pending];
  const key=JSON.stringify([selected,messages,problem,other,!!c,pages]);
+ if(signature!==key||!editable())hidePreview();
  if(signature!==key){
    const bottom=!signature||(!paging&&nearBottom());
    const restore=anchor(scrollBox,'article');
@@ -571,5 +639,7 @@ input.onkeydown=e=>{
  }
 };
 refresh().then(()=>{
- setInterval(()=>{if(!document.hidden&&!dialog.open)refresh()},1300);
+ const poll=()=>{if(!document.hidden&&!dialog.open)refresh()};
+ setInterval(poll,1300);
+ document.addEventListener('visibilitychange',poll);
 });
